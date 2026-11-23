@@ -1,0 +1,309 @@
+/**
+ * Main page: connection switch, selected node, proxy list, and subscription
+ * management. Everything lives on one scrollable page, mirroring the Android
+ * app's home screen.
+ */
+import { common, Want } from '@kit.AbilityKit';
+import { promptAction } from '@kit.ArkUI';
+import { vpnExtension } from '@kit.NetworkKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { Store } from '../model/Store';
+import { describeNode, ProxyNode, ProxyType, Subscription } from '../model/Types';
+import { SubscriptionService, ImportResult } from '../model/SubscriptionService';
+import { createDialer } from '../proxy/Dialer';
+
+const DOMAIN = 0xF000;
+const TAG = 'fqrouter2-ui';
+
+@Entry
+@Component
+struct Index {
+  @State nodes: ProxyNode[] = [];
+  @State subscriptions: Subscription[] = [];
+  @State selected: number = -1;
+  @State vpnEnabled: boolean = false;
+  @State vpnState: string = 'disconnected';
+  @State statusText: string = '未连接';
+  @State subscriptionUrl: string = '';
+  @State busy: boolean = false;
+  @State trafficText: string = '0 B';
+  @State errorText: string = '';
+
+  private store: Store = Store.getInstance();
+  private context: common.UIAbilityContext | undefined = undefined;
+
+  aboutToAppear(): void {
+    this.context = getContext(this) as common.UIAbilityContext;
+    this.store.init(this.context);
+    this.reload();
+    this.vpnState = AppStorage.get<string>('vpnState') ?? 'disconnected';
+  }
+
+  private reload(): void {
+    const config = this.store.get();
+    this.nodes = config.nodes.slice();
+    this.subscriptions = config.subscriptions.slice();
+    this.selected = config.selectedNode;
+    this.vpnEnabled = config.enabled;
+    this.updateStatus();
+  }
+
+  private updateStatus(): void {
+    if (this.vpnState === 'connected') {
+      this.statusText = '已连接';
+    } else if (this.vpnState === 'failed') {
+      this.statusText = '连接失败';
+    } else if (this.vpnEnabled) {
+      this.statusText = '正在连接…';
+    } else {
+      this.statusText = '未连接';
+    }
+    const config = this.store.get();
+    let total = 0;
+    for (const node of config.nodes) {
+      total += config.traffic[node.id] ?? 0;
+    }
+    this.trafficText = Store.formatBytes(total);
+  }
+
+  /** Ask the system to start our VPN extension ability. */
+  private async connect(): Promise<void> {
+    if (this.selected < 0 || this.selected >= this.nodes.length) {
+      promptAction.showToast({ message: '请先选择一个节点' });
+      return;
+    }
+    const node = this.nodes[this.selected];
+    const problem = this.validateNode(node);
+    if (problem.length > 0) {
+      promptAction.showToast({ message: problem });
+      return;
+    }
+    this.busy = true;
+    this.errorText = '';
+    try {
+      this.store.selectNode(this.selected);
+      this.store.setEnabled(true);
+      const want: Want = {
+        bundleName: 'fq.router2.app',
+        abilityName: 'FqVpnExtension'
+      };
+      await vpnExtension.startVpnExtensionAbility(want);
+      this.vpnState = 'connected';
+      this.vpnEnabled = true;
+      AppStorage.setOrCreate('vpnState', 'connected');
+    } catch (e) {
+      const err = e as BusinessError;
+      this.errorText = `启动失败：${err.code ?? ''} ${err.message ?? JSON.stringify(e)}`;
+      hilog.error(DOMAIN, TAG, 'start vpn failed: %{public}s', this.errorText);
+      this.vpnState = 'failed';
+      this.store.setEnabled(false);
+      this.vpnEnabled = false;
+    } finally {
+      this.busy = false;
+      this.updateStatus();
+    }
+  }
+
+  private async disconnect(): Promise<void> {
+    this.busy = true;
+    try {
+      const want: Want = { bundleName: 'fq.router2.app', abilityName: 'FqVpnExtension' };
+      await vpnExtension.stopVpnExtensionAbility(want);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'stop vpn failed: %{public}s', JSON.stringify(e));
+    }
+    this.store.setEnabled(false);
+    this.vpnEnabled = false;
+    this.vpnState = 'disconnected';
+    AppStorage.setOrCreate('vpnState', 'disconnected');
+    this.busy = false;
+    this.updateStatus();
+  }
+
+  /** Reject a node before the VPN starts rather than failing inside it. */
+  private validateNode(node: ProxyNode): string {
+    try {
+      return createDialer(node).validate();
+    } catch (e) {
+      return e instanceof Error ? e.message : JSON.stringify(e);
+    }
+  }
+
+  private async importSubscription(): Promise<void> {
+    this.busy = true;
+    const result: ImportResult = await SubscriptionService.import(this.store, this.subscriptionUrl);
+    this.busy = false;
+    promptAction.showToast({ message: result.message });
+    if (result.ok) {
+      this.subscriptionUrl = '';
+      this.reload();
+    }
+  }
+
+  private async refreshSubscriptions(): Promise<void> {
+    this.busy = true;
+    const result = await SubscriptionService.refreshAll(this.store);
+    this.busy = false;
+    promptAction.showToast({ message: result.message });
+    this.reload();
+  }
+
+  build() {
+    Column() {
+      // ---- status card ----
+      Column() {
+        Text(this.statusText)
+          .fontSize(28)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.vpnState === 'connected' ? $r('app.color.success') : $r('app.color.text_primary'))
+        Text(this.selected >= 0 && this.selected < this.nodes.length
+          ? describeNode(this.nodes[this.selected]) : '未选择节点')
+          .fontSize(14)
+          .fontColor($r('app.color.text_secondary'))
+          .margin({ top: 6 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(`流量 ${this.trafficText}`)
+          .fontSize(12)
+          .fontColor($r('app.color.text_secondary'))
+          .margin({ top: 4 })
+
+        Button(this.vpnEnabled ? '断开' : '连接')
+          .width('70%')
+          .height(44)
+          .margin({ top: 18 })
+          .backgroundColor(this.vpnEnabled ? $r('app.color.danger') : $r('app.color.primary'))
+          .enabled(!this.busy)
+          .onClick(() => {
+            if (this.vpnEnabled) {
+              this.disconnect();
+            } else {
+              this.connect();
+            }
+          })
+      }
+      .width('100%')
+      .padding(20)
+      .backgroundColor(Color.White)
+      .borderRadius(16)
+
+      if (this.errorText.length > 0) {
+        Text(this.errorText)
+          .fontSize(12)
+          .fontColor($r('app.color.danger'))
+          .width('100%')
+          .padding({ left: 8, right: 8, top: 6 })
+      }
+
+      // ---- node list ----
+      Row() {
+        Text('节点').fontSize(16).fontWeight(FontWeight.Medium)
+        Blank()
+        Text(`${this.nodes.length} 个`).fontSize(12).fontColor($r('app.color.text_secondary'))
+      }
+      .width('100%')
+      .padding({ left: 8, right: 8, top: 18, bottom: 6 })
+
+      List({ space: 8 }) {
+        ForEach(this.nodes, (node: ProxyNode, index: number) => {
+          ListItem() {
+            Row() {
+              Column() {
+                Text(describeNode(node)).fontSize(15).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(`${node.type} · ${node.host}:${node.port}`)
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_secondary'))
+                  .margin({ top: 2 })
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              if (this.selected === index) {
+                Text('✓').fontSize(18).fontColor($r('app.color.primary'))
+              }
+            }
+            .width('100%')
+            .padding(12)
+            .backgroundColor(Color.White)
+            .borderRadius(12)
+            .onClick(() => {
+              this.selected = index;
+              this.store.selectNode(index);
+            })
+          }
+        }, (node: ProxyNode) => node.id)
+      }
+      .layoutWeight(1)
+      .width('100%')
+
+      // ---- subscription section ----
+      Column() {
+        Row() {
+          Text('订阅').fontSize(16).fontWeight(FontWeight.Medium)
+          Blank()
+          if (this.subscriptions.length > 0) {
+            Text('刷新全部')
+              .fontSize(13)
+              .fontColor($r('app.color.primary'))
+              .onClick(() => this.refreshSubscriptions())
+          }
+        }
+        .width('100%')
+
+        Row() {
+          TextInput({ placeholder: 'https://example.com/api/v1/client/subscribe?token=...', text: this.subscriptionUrl })
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(13)
+            .onChange((value: string) => {
+              this.subscriptionUrl = value;
+            })
+          Button('导入')
+            .height(40)
+            .margin({ left: 8 })
+            .enabled(!this.busy)
+            .onClick(() => this.importSubscription())
+        }
+        .width('100%')
+        .margin({ top: 8 })
+
+        ForEach(this.subscriptions, (subscription: Subscription) => {
+          Row() {
+            Text(subscription.url)
+              .fontSize(11)
+              .fontColor($r('app.color.text_secondary'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(`${subscription.nodeIds.length} 个`)
+              .fontSize(11)
+              .fontColor($r('app.color.text_secondary'))
+            Text('删除')
+              .fontSize(12)
+              .fontColor($r('app.color.danger'))
+              .margin({ left: 10 })
+              .onClick(() => {
+                SubscriptionService.remove(this.store, subscription.id);
+                this.reload();
+              })
+          }
+          .width('100%')
+          .padding({ top: 6 })
+        }, (subscription: Subscription) => subscription.id)
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor(Color.White)
+      .borderRadius(16)
+      .margin({ top: 12 })
+    }
+    .width('100%')
+    .height('100%')
+    .padding(16)
+    .backgroundColor($r('app.color.page_background'))
+  }
+}

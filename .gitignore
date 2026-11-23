@@ -1,0 +1,11 @@
+# 构建产物
+/entry/build/
+/build/
+/.hvigor/
+/.idea/
+/oh_modules/
+/entry/oh_modules/
+local.properties
+*.hap
+*.app
+.DS_Store

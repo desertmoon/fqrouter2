@@ -1,0 +1,11 @@
+{
+  "modelVersion": "26.0.0",
+  "name": "fqrouter2",
+  "version": "2.0.0",
+  "description": "fqrouter for HarmonyOS",
+  "main": "",
+  "author": "fqrouter",
+  "license": "Apache-2.0",
+  "dependencies": {},
+  "devDependencies": {}
+}

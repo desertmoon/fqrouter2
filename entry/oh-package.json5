@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "2.0.0",
+  "description": "fqrouter2 entry module",
+  "main": "",
+  "author": "fqrouter",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

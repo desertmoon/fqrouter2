@@ -1,0 +1,8 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "翻墙路由器主模块" },
+    { "name": "EntryAbility_desc", "value": "翻墙路由器" },
+    { "name": "EntryAbility_label", "value": "翻墙路由器" },
+    { "name": "FqVpnExtension_desc", "value": "翻墙路由器 VPN 服务" }
+  ]
+}
