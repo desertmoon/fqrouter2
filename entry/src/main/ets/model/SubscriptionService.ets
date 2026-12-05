@@ -17,6 +17,16 @@ const DOMAIN = 0xF000;
 const TAG = 'fqrouter2-subs';
 const TIMEOUT_MS = 20000;
 const MAX_BYTES = 4 * 1024 * 1024;
+/**
+ * Resolvers used for subscription downloads.
+ *
+ * The system resolver on a phone that has ever run another VPN can be left
+ * pointing at that VPN's fake-ip range (198.18.0.0/15), which turns a
+ * subscription host into an address that cannot be dialled from here - the
+ * download then times out with no hint about why. Asking these directly keeps
+ * the import working regardless of what the system resolver says.
+ */
+const DNS_SERVERS: string[] = ['223.5.5.5', '119.29.29.29'];
 
 export interface ImportResult {
   ok: boolean;
@@ -40,6 +50,7 @@ export class SubscriptionService {
       body = await SubscriptionService.download(trimmed);
     } catch (e) {
       const reason = e instanceof Error ? e.message : JSON.stringify(e);
+      hilog.error(DOMAIN, TAG, 'download %{public}s failed: %{public}s', trimmed, reason);
       return { ok: false, message: `下载失败：${reason}`, added: 0, skipped: 0 };
     }
     if (body.length > MAX_BYTES) {
@@ -150,7 +161,8 @@ export class SubscriptionService {
         method: http.RequestMethod.GET,
         connectTimeout: TIMEOUT_MS,
         readTimeout: TIMEOUT_MS,
-        header: { 'User-Agent': 'fqrouter2/2.0.0' }
+        header: { 'User-Agent': 'fqrouter2/2.0.0' },
+        dnsServers: DNS_SERVERS
       });
       if (response.responseCode !== 200) {
         throw new Error(`HTTP ${response.responseCode}`);
