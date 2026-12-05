@@ -1,0 +1,17 @@
+diff --git a/include/quicly.h b/include/quicly.h
+index 2456ce3..16e46d9 100644
+--- a/include/quicly.h
++++ b/include/quicly.h
+@@ -1595,6 +1595,12 @@ static int quicly_stream_is_self_initiated(quicly_stream_t *stream);
+  * * While the API is designed to look like synchronous, application still has to call `quicly_send` for the time being.
+  */
+ void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, size_t num_datagrams);
++/**
++ * [LOCAL PATCH] Requests that a PING frame be emitted with the next call to `quicly_send`. A PING is ACK-eliciting, so it also
++ * rearms the local idle timer. Long-lived connections whose peer advertises a short `max_idle_timeout` (RFC 9000 negotiates the
++ * minimum of the two values) use this to stay alive while idle.
++ */
++void quicly_request_keepalive(quicly_conn_t *conn);
+ /**
+  * Sets CC to the specified type. Returns a boolean indicating if the operation was successful.
+  */

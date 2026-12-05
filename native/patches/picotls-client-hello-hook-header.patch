@@ -1,0 +1,22 @@
+diff --git a/include/picotls.h b/include/picotls.h
+index 65b6723..4dbdc89 100644
+--- a/include/picotls.h
++++ b/include/picotls.h
+@@ -1778,6 +1778,17 @@ uint16_t ptls_get_negotiated_group(ptls_t *tls);
+  * FIXME: this function always return false when the TLS session is exported and imported
+  */
+ int ptls_is_ech_handshake(ptls_t *tls, uint8_t *config_id, ptls_hpke_kem_t **kem, ptls_hpke_cipher_suite_t **cipher);
++/**
++ * [LOCAL PATCH] callback invoked with the finished ClientHello (handshake header included) after it has been encoded but
++ * before the transcript hash and any PSK binder are computed, so the callback may rewrite bytes in place. The key share
++ * context is handed over so that the callback can derive a shared secret; it must not be released.
++ */
++typedef int (*ptls_client_hello_hook_t)(ptls_t *tls, ptls_iovec_t message, ptls_key_exchange_context_t *key_share_ctx,
++                                        void *data);
++/**
++ * [LOCAL PATCH] installs the ClientHello hook.
++ */
++void ptls_set_client_hello_hook(ptls_t *tls, ptls_client_hello_hook_t cb, void *data);
+ /**
+  * returns a pointer to user data pointer (client is reponsible for freeing the associated data prior to calling ptls_free)
+  */

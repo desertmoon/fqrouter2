@@ -10,8 +10,9 @@ local.properties
 *.app
 .DS_Store
 
-# 原生模块产物：由 build-native.sh 从 picotls/picoquic 交叉编译生成
+# 原生模块产物：由 build-native.ps1 从 native/third_party 交叉编译生成
 /entry/libs/
+/native/build/
 
 # 本机签名配置（含 DevEco 加密口令），由 Studio 的自动签名生成，不入库
 build-profile.local.json5

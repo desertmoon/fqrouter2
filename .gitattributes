@@ -1,0 +1,19 @@
+# Patches and the vendored trees they apply to must stay byte-identical to
+# upstream on every checkout. With core.autocrlf=true Windows would rewrite
+# them to CRLF, and then `git apply` no longer matches the context lines.
+*.patch    text eol=lf
+*.c        text eol=lf
+*.h        text eol=lf
+*.inc      text eol=lf
+*.md       text eol=lf
+*.ets      text eol=lf
+*.json5    text eol=lf
+*.sh       text eol=lf
+*.js       text eol=lf
+
+# The tarballs under native/third_party ship a few binary fixtures.
+*.png      binary
+*.p12      binary
+*.p7b      binary
+*.cer      binary
+*.hap      binary

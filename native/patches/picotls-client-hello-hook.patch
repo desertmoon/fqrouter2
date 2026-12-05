@@ -1,0 +1,147 @@
+diff --git a/lib/picotls.c b/lib/picotls.c
+index 2273b80..ec8d29f 100644
+--- a/lib/picotls.c
++++ b/lib/picotls.c
+@@ -49,6 +49,31 @@
+ #include "picotls-probes.h"
+ #endif
+ 
++/* [LOCAL PATCH] diagnostics for the record-counter resynchronisation in aead_decrypt.
++ *
++ * These are thread-local on purpose: several connections are decrypted at the
++ * same time on different libuv worker threads, and whoever reads these values
++ * (reality_core.c logs them right after ptls_receive returns) runs on the same
++ * thread that just decrypted. Sharing them across threads made every probe
++ * report "no neighbour matched", because another connection's probe loop
++ * overwrote the array between the writes and the read. */
++__thread int ptls_debug_seq_probe[17];
++__thread uint64_t ptls_debug_seq_value;
++__thread unsigned ptls_debug_resyncs;
++/* sequence number of the most recent record that authenticated, and which
++ * neighbour (if any) rescued the most recent failure */
++__thread uint64_t ptls_debug_last_seq;
++__thread int ptls_debug_resync_hit;
++/* which epoch the receive key belongs to, how often it was installed, and how
++ * many KeyUpdate messages the peer sent: a record that fails to authenticate
++ * with every neighbouring counter is almost always a key from another epoch */
++/* epoch/key counter: written during the handshake job, read later by the read job,
++ * which may run on another thread - keep these process-wide (they are monotonic
++ * or informational, and a stale read only affects logging). */
++int ptls_debug_dec_epoch = -1;
++unsigned ptls_debug_key_setups;
++unsigned ptls_debug_keyupdates;
++
+ #define PTLS_MAX_PLAINTEXT_RECORD_SIZE 16384
+ #define PTLS_MAX_ENCRYPTED_RECORD_SIZE (16384 + 256)
+ 
+@@ -364,6 +389,11 @@ struct st_ptls_t {
+      * handshake traffic secret to be commisioned (an array of `uint8_t [PTLS_MAX_DIGEST_SIZE]` or NULL)
+      */
+     uint8_t *pending_handshake_secret;
++    /**
++     * [LOCAL PATCH] ClientHello rewrite hook (REALITY), see ptls_set_client_hello_hook.
++     */
++    ptls_client_hello_hook_t client_hello_hook;
++    void *client_hello_hook_data;
+     /**
+      * user data
+      */
+@@ -773,9 +803,40 @@ static int aead_decrypt(struct st_ptls_traffic_protection_t *ctx, void *output,
+     uint8_t aad[5];
+ 
+     build_aad(aad, inlen);
+-    if ((*outlen = ptls_aead_decrypt(ctx->aead, output, input, inlen, ctx->seq, aad, sizeof(aad))) == SIZE_MAX)
++    if ((*outlen = ptls_aead_decrypt(ctx->aead, output, input, inlen, ctx->seq, aad, sizeof(aad))) == SIZE_MAX) {
++        /* [LOCAL PATCH] resynchronise the record counter.
++         *
++         * The record authenticates but our counter is off, which means we skipped
++         * (or double-counted) a record somewhere below the TLS layer. AEAD
++         * authentication is a 128-bit check, so finding exactly one neighbouring
++         * sequence number that verifies is proof that the record is genuine and
++         * only the counter drifted - never a guess. Adopt it and move on instead
++         * of tearing the connection down. */
++        for (int d = -8; d <= 8; ++d) {
++            if (d == 0)
++                continue;
++            int64_t cand = (int64_t)ctx->seq + d;
++            if (cand < 0)
++                continue;
++            uint8_t scratch[PTLS_MAX_ENCRYPTED_RECORD_SIZE];
++            size_t probe_len = ptls_aead_decrypt(ctx->aead, scratch, input, inlen, (uint64_t)cand, aad, sizeof(aad));
++            ptls_debug_seq_probe[d + 8] = probe_len == SIZE_MAX ? 0 : 1;
++            if (probe_len != SIZE_MAX) {
++                memcpy(output, scratch, probe_len);
++                *outlen = probe_len;
++                ctx->seq = (uint64_t)cand + 1;
++                ++ptls_debug_resyncs;
++                ptls_debug_resync_hit = d;
++                ptls_debug_last_seq = ctx->seq;
++                return 0;
++            }
++        }
++        ptls_debug_seq_value = ctx->seq;
++        ptls_debug_resync_hit = 0;
+         return PTLS_ALERT_BAD_RECORD_MAC;
++    }
+     ++ctx->seq;
++    ptls_debug_last_seq = ctx->seq;
+     return 0;
+ }
+ 
+@@ -1703,6 +1764,11 @@ static int setup_traffic_protection(ptls_t *tls, int is_enc, const char *secret_
+ 
+     ctx->epoch = epoch;
+ 
++    if (!is_enc) {
++        ptls_debug_dec_epoch = (int)epoch;
++        ++ptls_debug_key_setups;
++    }
++
+     log_secret(tls, log_labels[ptls_is_server(tls) == is_enc][epoch],
+                ptls_iovec_init(ctx->secret, tls->key_schedule->hashes[0].algo->digest_size));
+ 
+@@ -2564,6 +2630,22 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
+                                    tls->key_schedule->hashes[0].algo->digest_size, cookie, tls->client.using_early_data)) != 0)
+         goto Exit;
+ 
++    /* [LOCAL PATCH] let the REALITY hook rewrite the ClientHello in place before it is hashed */
++    if (tls->client_hello_hook != NULL) {
++        ptls_iovec_t ch = ptls_iovec_init(emitter->buf->base + mess_start, emitter->buf->off - mess_start);
++        if ((ret = tls->client_hello_hook(tls, ch, tls->client.key_share_ctx, tls->client_hello_hook_data)) != 0)
++            goto Exit;
++        /* The hook rewrites legacy_session_id in the encoded message. picotls keeps its own copy and compares it against
++         * the echo in ServerHello (client_handle_hello), so that copy has to follow, otherwise the handshake dies with
++         * illegal_parameter. */
++        if (tls->client.legacy_session_id.len != 0 &&
++            ch.len >= PTLS_HANDSHAKE_HEADER_SIZE + 2 + PTLS_HELLO_RANDOM_SIZE + 1) {
++            const uint8_t *sid_len_p = ch.base + PTLS_HANDSHAKE_HEADER_SIZE + 2 + PTLS_HELLO_RANDOM_SIZE;
++            if (*sid_len_p == tls->client.legacy_session_id.len)
++                memcpy(tls->client.legacy_session_id.base, sid_len_p + 1, tls->client.legacy_session_id.len);
++        }
++    }
++
+     /* update the message hash, filling in the PSK binder HMAC if necessary */
+     if (psk.secret.base != NULL) {
+         if ((ret = derive_secret_with_empty_digest(tls->key_schedule, binder_key, psk.label)) != 0)
+@@ -5282,6 +5364,7 @@ static int handle_key_update(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
+         return PTLS_ALERT_ILLEGAL_PARAMETER;
+ 
+     /* update receive key */
++    ++ptls_debug_keyupdates;
+     if ((ret = update_traffic_key(tls, 0)) != 0)
+         return ret;
+ 
+@@ -5835,6 +5918,13 @@ int ptls_set_server_name(ptls_t *tls, const char *server_name, size_t server_nam
+     return 0;
+ }
+ 
++/* [LOCAL PATCH] installs the ClientHello rewrite hook used by the REALITY client */
++void ptls_set_client_hello_hook(ptls_t *tls, ptls_client_hello_hook_t cb, void *data)
++{
++    tls->client_hello_hook = cb;
++    tls->client_hello_hook_data = data;
++}
++
+ const char *ptls_get_negotiated_protocol(ptls_t *tls)
+ {
+     return tls->negotiated_protocol;

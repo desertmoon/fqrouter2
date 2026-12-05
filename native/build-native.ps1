@@ -1,9 +1,10 @@
 # Builds entry/libs/arm64-v8a/libfqreality.so for OHOS aarch64.
 #
-# Windows port of build-native.sh. The original script assumed DevEco on macOS and
-# a prebuilt libpicotls.a under /tmp; here picotls is cross-compiled from source
-# (with the ptls_set_client_hello_hook patch) into native/build/libpicotls.a,
-# and quicly is cross-compiled from source into native/build/libquicly.a.
+# The third-party sources this needs are vendored under native/third_party in
+# their pristine upstream state. The two local modifications REALITY and
+# Hysteria2 depend on live in native/patches and are applied to a scratch copy
+# under native/build/src, so the vendored trees stay byte-identical to upstream
+# and a patch that stops applying is a loud failure instead of silent drift.
 #
 #   pwsh -File native/build-native.ps1            # incremental
 #   pwsh -File native/build-native.ps1 -Clean     # rebuild everything
@@ -13,25 +14,65 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$Root        = 'C:\Downloads\fqrouter2-build\fqrouter2'
-$PicotlsSrc  = 'C:\Downloads\fqrouter2-build\native\picotls-master'
-$QuicSrc     = 'C:\Downloads\fqrouter2-build\native\quicly-master'
-$BuildDir    = 'C:\Downloads\fqrouter2-build\native\build'
-$Ndk         = 'C:\tools\command-line-tools\sdk\default\openharmony\native'
-$Clang       = "$Ndk\llvm\bin\clang.exe"
-$Ar          = "$Ndk\llvm\bin\llvm-ar.exe"
-$Sys         = "$Ndk\sysroot"
-$Cpp         = "$Root\entry\src\main\cpp"
-$Out         = "$Root\entry\libs\arm64-v8a\libfqreality.so"
-$LibPicotls  = "$BuildDir\libpicotls.a"
-$LibQuicly   = "$BuildDir\libquicly.a"
+$Root       = Split-Path $PSScriptRoot -Parent
+$ThirdParty = "$PSScriptRoot\third_party"
+$Patches    = "$PSScriptRoot\patches"
+$BuildDir   = "$PSScriptRoot\build"
+$SrcDir     = "$BuildDir\src"
+$Ndk        = if ($env:OHOS_NDK) { $env:OHOS_NDK } else { 'C:\tools\command-line-tools\sdk\default\openharmony\native' }
+$Clang      = "$Ndk\llvm\bin\clang.exe"
+$Ar         = "$Ndk\llvm\bin\llvm-ar.exe"
+$Sys        = "$Ndk\sysroot"
+$Cpp        = "$Root\entry\src\main\cpp"
+$Out        = "$Root\entry\libs\arm64-v8a\libfqreality.so"
+$LibPicotls = "$BuildDir\libpicotls.a"
+$LibQuicly  = "$BuildDir\libquicly.a"
 
 if ($Clean) {
     Remove-Item "$BuildDir\*.o" -Force -ErrorAction SilentlyContinue
     Remove-Item $LibPicotls -Force -ErrorAction SilentlyContinue
     Remove-Item $LibQuicly -Force -ErrorAction SilentlyContinue
+    Remove-Item $SrcDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+if (-not (Test-Path $Clang)) {
+    throw "OHOS clang not found at $Clang (set OHOS_NDK to the DevEco native SDK directory)"
 }
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+
+# Stage a patched copy of the vendored sources. git apply is used purely as a
+# patch tool here; it does not need a repository.
+if (-not (Test-Path "$SrcDir\picotls\lib\picotls.c")) {
+    Write-Host 'staging third_party into build/src'
+    New-Item -ItemType Directory -Force -Path $SrcDir | Out-Null
+    Copy-Item "$ThirdParty\picotls" "$SrcDir\picotls" -Recurse -Force
+    Copy-Item "$ThirdParty\quicly"  "$SrcDir\quicly"  -Recurse -Force
+
+    $git = (Get-Command git.exe -ErrorAction SilentlyContinue).Source
+    if (-not $git -and (Test-Path 'C:\Program Files\Git\cmd\git.exe')) { $git = 'C:\Program Files\Git\cmd\git.exe' }
+    if (-not $git) { throw 'git.exe is required to apply native/patches' }
+
+    $apply = @(
+        @('picotls', 'picotls-client-hello-hook-header.patch'),
+        @('picotls', 'picotls-client-hello-hook.patch'),
+        @('quicly',  'quicly-keepalive-header.patch'),
+        @('quicly',  'quicly-keepalive.patch')
+    )
+    foreach ($a in $apply) {
+        $dir = "$SrcDir\$($a[0])"
+        Write-Host "  patch $($a[1])"
+        Push-Location $dir
+        try {
+            & $git apply --whitespace=nowarn "$Patches\$($a[1])"
+            if ($LASTEXITCODE -ne 0) { throw "failed to apply $($a[1])" }
+        } finally {
+            Pop-Location
+        }
+    }
+}
+
+$PicotlsSrc = "$SrcDir\picotls"
+$QuicSrc    = "$SrcDir\quicly"
 
 $Common = @(
     '-target', 'aarch64-linux-ohos',
@@ -94,7 +135,7 @@ if (-not (Test-Path $LibPicotls)) {
     if ($LASTEXITCODE -ne 0) { throw 'llvm-ar failed (picotls)' }
 }
 
-# quicly (source list from quic_compile.ps1 — matches quicly-master/lib/*.c)
+# quicly (the library sources; tests and the command line tools are not needed)
 $QuicSources = @(
     @("$QuicSrc\lib\quicly.c",        'q_quicly.o'),
     @("$QuicSrc\lib\defaults.c",      'q_defaults.o'),
@@ -128,29 +169,13 @@ if (-not (Test-Path $LibQuicly)) {
     Write-Host "  AR  $LibQuicly ($((Get-Item $LibQuicly).Length) bytes)"
 }
 
-Write-Host 'compiling reality_core.c'
-& $Clang @Common -c "$Cpp\reality_core.c" -o "$BuildDir\reality_core.o" 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'reality_core.c failed' }
-
-Write-Host 'compiling napi_reality.c'
-& $Clang @Common -c "$Cpp\napi_reality.c" -o "$BuildDir\napi_reality.o" 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'napi_reality.c failed' }
-
-Write-Host 'compiling hy2_client.c'
-& $Clang @Common -c "$Cpp\hy2_client.c" -o "$BuildDir\hy2_client.o" 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'hy2_client.c failed' }
-
-Write-Host 'compiling hy2_h3.c'
-& $Clang @Common -c "$Cpp\hy2_h3.c" -o "$BuildDir\hy2_h3.o" 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'hy2_h3.c failed' }
-
-Write-Host 'compiling vmess_client.c'
-& $Clang @Common -c "$Cpp\vmess_client.c" -o "$BuildDir\vmess_client.o" 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'vmess_client.c failed' }
-
-Write-Host 'compiling doh_client.c'
-& $Clang @Common -c "$Cpp\doh_client.c" -o "$BuildDir\doh_client.o" 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'doh_client.c failed' }
+$AppSources = @('reality_core.c', 'napi_reality.c', 'hy2_client.c', 'hy2_h3.c', 'vmess_client.c', 'doh_client.c')
+foreach ($s in $AppSources) {
+    $obj = "$BuildDir\$([IO.Path]::GetFileNameWithoutExtension($s)).o"
+    Write-Host "compiling $s"
+    & $Clang @Common -c "$Cpp\$s" -o $obj 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "$s failed" }
+}
 
 Write-Host "linking $Out"
 New-Item -ItemType Directory -Force -Path (Split-Path $Out) | Out-Null

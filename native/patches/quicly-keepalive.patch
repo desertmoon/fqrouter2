@@ -1,0 +1,69 @@
+diff --git a/lib/quicly.c b/lib/quicly.c
+index 7d27dc3..a3360be 100644
+--- a/lib/quicly.c
++++ b/lib/quicly.c
+@@ -456,6 +456,13 @@ struct st_quicly_conn_t {
+          * delivery rate estimator
+          */
+         quicly_ratemeter_t ratemeter;
++        /**
++         * [LOCAL PATCH] set by quicly_request_keepalive(), consumed by the next
++         * 1-RTT send as a single PING frame. quicly has no public API for
++         * application-driven keepalives, yet a proxy tunnel must not go quiet
++         * for longer than the peer's max_idle_timeout.
++         */
++        unsigned keepalive_requested : 1;
+     } egress;
+     /**
+      * close reason
+@@ -5869,6 +5876,19 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
+                         QUICLY_LOG_CONN(ping_send, conn, {});
+                     }
+                 }
++                /* [LOCAL PATCH] application-driven keepalive: emit one PING so
++                 * the peer sees traffic and neither side trips its idle timer.
++                 * A PING is ACK-eliciting, which also rearms our own idle
++                 * timeout through update_idle_timeout() below. */
++                if (conn->egress.keepalive_requested && get_epoch(s->current.first_byte) == QUICLY_EPOCH_1RTT) {
++                    if ((ret = do_allocate_frame(conn, s, 1, ALLOCATE_FRAME_TYPE_ACK_ELICITING)) != 0)
++                        goto Exit;
++                    *s->dst++ = QUICLY_FRAME_TYPE_PING;
++                    ++conn->super.stats.num_frames_sent.ping;
++                    QUICLY_PROBE(PING_SEND, conn, conn->stash.now);
++                    QUICLY_LOG_CONN(ping_send, conn, {});
++                    conn->egress.keepalive_requested = 0;
++                }
+                 /* take actions only permitted for short header packets */
+                 if (conn->application->one_rtt_writable) {
+                     /* send HANDSHAKE_DONE */
+@@ -6013,6 +6033,15 @@ void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, s
+     }
+ }
+ 
++/* [LOCAL PATCH] Ask quicly to put a PING on the wire with the next send. The
++ * caller still has to invoke quicly_send(); the flag is consumed by the 1-RTT
++ * send path. Used by long-lived proxy tunnels, whose peer advertises a
++ * max_idle_timeout far shorter than the tunnel's useful lifetime. */
++void quicly_request_keepalive(quicly_conn_t *conn)
++{
++    conn->egress.keepalive_requested = 1;
++}
++
+ int quicly_set_cc(quicly_conn_t *conn, quicly_cc_type_t *cc)
+ {
+     return cc->cc_switch(&conn->egress.cc);
+@@ -6080,8 +6109,12 @@ quicly_error_t quicly_send(quicly_conn_t *conn, quicly_address_t *dest, quicly_a
+ 
+     lock_now(conn, 0);
+ 
+-    /* bail out if there's nothing scheduled to be sent */
+-    if (conn->stash.now < quicly_get_first_timeout(conn)) {
++    /* bail out if there's nothing scheduled to be sent.
++     * [LOCAL PATCH] A pending keepalive is itself a reason to send: on an idle
++     * connection quicly_get_first_timeout() is the (far away) idle deadline, so
++     * without this exception the request below would never be consumed and the
++     * connection would still die of idleness. */
++    if (!conn->egress.keepalive_requested && conn->stash.now < quicly_get_first_timeout(conn)) {
+         ret = 0;
+         goto Exit;
+     }
