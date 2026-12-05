@@ -14,6 +14,7 @@ import { SubscriptionService, ImportResult } from '../model/SubscriptionService'
 import { createDialer } from '../proxy/Dialer';
 import { isIpLiteral, resolveHostAddresses } from '../model/HostResolver';
 import { formatSpeed, NodeTraffic, trafficOf, TRAFFIC_FILE, TrafficBook } from '../model/Traffic';
+import { LatencyResult, measureLatencies } from '../model/Latency';
 
 const DOMAIN = 0xF000;
 const TAG = 'fqrouter2-ui';
@@ -36,6 +37,8 @@ struct Index {
   @State trafficText: string = '0 B';
   /** Per-node counters, refreshed by the extension once a second. */
   @State trafficRows: NodeTraffic[] = [];
+  /** TCP handshake time per node id, in ms; -1 means unreachable. */
+  @State latencies: Map<string, number> = new Map();
   @State errorText: string = '';
 
   private store: Store = Store.getInstance();
@@ -45,6 +48,8 @@ struct Index {
   private connectedAt: number = 0;
   /** Consecutive checks that found no VPN bearer. */
   private missingChecks: number = 0;
+  /** True while a measurement pass is running, so passes cannot overlap. */
+  private probing: boolean = false;
 
   aboutToAppear(): void {
     this.context = getContext(this) as common.UIAbilityContext;
@@ -163,6 +168,36 @@ struct Index {
     const liveState = AppStorage.get<string>('vpnState');
     this.vpnEnabled = liveState === 'connected';
     this.updateStatus();
+    this.measureAll();
+  }
+
+  /**
+   * Measure every node, unless the tunnel is up.
+   *
+   * A connect() from this process would be captured by our own TUN (only the
+   * extension can protect a socket), so probing while connected would send the
+   * relay chasing the same node again. The values from before the tunnel came
+   * up stay on screen instead.
+   */
+  private measureAll(): void {
+    if (this.probing || this.vpnEnabled || this.nodes.length === 0) {
+      return;
+    }
+    this.probing = true;
+    const targets: ProxyNode[] = this.nodes.slice();
+    measureLatencies(targets, (result: LatencyResult) => {
+      // Reassign rather than mutate: @State on a Map only notifies on a new
+      // reference, and the list has to redraw as each probe lands.
+      const updated = new Map(this.latencies);
+      updated.set(result.id, result.ms);
+      this.latencies = updated;
+    }).then(() => {
+      this.probing = false;
+      hilog.info(DOMAIN, TAG, 'latency pass done for %{public}d node(s)', targets.length);
+    }).catch((e: Object) => {
+      this.probing = false;
+      hilog.warn(DOMAIN, TAG, 'latency pass failed: %{public}s', JSON.stringify(e));
+    });
   }
 
   private updateStatus(): void {
@@ -355,9 +390,42 @@ struct Index {
    * Nodes with no traffic yet still get the line, in the secondary colour, so
    * the list does not jump as soon as the first byte arrives.
    */
+  /** "32 ms", or "—" until the first probe lands. */
+  private latencyText(node: ProxyNode): string {
+    const ms = this.latencies.get(node.id);
+    if (ms === undefined) {
+      return '—';
+    }
+    if (ms < 0) {
+      return '超时';
+    }
+    return `${ms} ms`;
+  }
+
+  /** Green under 100 ms, amber under 300, red beyond, grey when unknown. */
+  private latencyColor(node: ProxyNode): ResourceColor {
+    const ms = this.latencies.get(node.id);
+    if (ms === undefined) {
+      return $r('app.color.text_secondary');
+    }
+    if (ms < 0) {
+      return $r('app.color.danger');
+    }
+    if (ms < 100) {
+      return $r('app.color.success');
+    }
+    if (ms < 300) {
+      return $r('app.color.warning');
+    }
+    return $r('app.color.danger');
+  }
+
   @Builder
   trafficLine(node: ProxyNode) {
     Row() {
+      Text(this.latencyText(node))
+        .fontSize(11)
+        .fontColor(this.latencyColor(node))
       Text(`↓ ${formatSpeed(trafficOf(this.trafficRows, node.id).rxSpeed)}`)
         .fontSize(11)
         .fontColor($r('app.color.text_secondary'))

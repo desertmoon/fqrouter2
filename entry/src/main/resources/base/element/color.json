@@ -7,6 +7,7 @@
     { "name": "text_secondary", "value": "#99182431" },
     { "name": "divider", "value": "#33182431" },
     { "name": "success", "value": "#64BB5C" },
+    { "name": "warning", "value": "#E8A33D" },
     { "name": "danger", "value": "#E84026" }
   ]
 }

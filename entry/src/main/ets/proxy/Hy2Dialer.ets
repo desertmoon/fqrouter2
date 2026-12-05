@@ -58,7 +58,7 @@ export class Hy2Dialer {
     return list;
   }
 
-  async dial(host: string, port: number): Promise<Stream> {
+  async dial(host: string, port: number, timeoutMs: number = 15000): Promise<Stream> {
     const err = this.validate();
     if (err.length > 0) {
       hilog.error(DOMAIN, TAG, 'hy2 dial preflight failed: %{public}s', err);
@@ -86,7 +86,7 @@ export class Hy2Dialer {
               targetPort: port,
             },
             this.protect,
-            15000,
+            timeoutMs,
             fresh
           );
           hilog.info(DOMAIN, TAG, 'hy2 stream open to %{public}s:%{public}d via %{public}s:%{public}d',
