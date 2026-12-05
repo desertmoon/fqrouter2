@@ -80,6 +80,8 @@ const TUNNEL_DNS_SERVERS: string[] = ['8.8.8.8', '1.1.1.1'];
 const DOH_HOST = 'dns.google';
 /** How long a tunnelled answer is reused. DNS TTLs are longer, but a minute is enough. */
 const DNS_CACHE_TTL = 60000;
+/** QTYPE for IPv6 addresses. The tunnel carries IPv4 only, so these are answered empty. */
+const DNS_TYPE_AAAA = 28;
 /**
  * How long one tunnelled lookup may take before the local resolver is used.
  *
@@ -899,6 +901,20 @@ export class TunRelay {
    * inside the tunnel.
    */
   private resolveThroughTunnel(key: ConnectionKey, query: Uint8Array): void {
+    // AAAA lookups are answered here, without asking anyone: the tunnel carries
+    // IPv4 only (the QUIC and REALITY sockets are AF_INET, and the tun route
+    // config sets isIPv6Accepted = false), so an IPv6 address is unusable. Left
+    // alone, the client would get a real AAAA record from dns.google, prefer it
+    // per RFC 6724, and every connection would fail - i.ytimg.com is the one that
+    // bites, because YouTube thumbnails are the first thing on the page and they
+    // all come from there. An empty NOERROR tells the client "no AAAA", which is
+    // exactly true for this tunnel, and it falls back to the A record.
+    if (dnsQuestionType(query) === DNS_TYPE_AAAA) {
+      hilog.info(DOMAIN, TAG, 'dns aaaa %{public}s answered empty, the tunnel is ipv4 only',
+        dnsQuestionName(query));
+      this.writeUdp(key, dnsEmptyAnswer(query));
+      return;
+    }
     const cacheKey = dnsCacheKey(query);
     const cached = this.dnsCache.get(cacheKey);
     if (cached !== undefined && Date.now() - cached.at < DNS_CACHE_TTL) {
@@ -1583,6 +1599,45 @@ function dnsServfail(query: Uint8Array): Uint8Array {
   reply[2] = (query[2] & 0x79) | 0x80;
   // RA = 1 (we are a recursive resolver from the client's point of view), rcode = 2.
   reply[3] = 0x82;
+  reply[6] = 0;
+  reply[7] = 0;
+  reply[8] = 0;
+  reply[9] = 0;
+  reply[10] = 0;
+  reply[11] = 0;
+  return reply;
+}
+
+/** QTYPE of the first question, or 0 when the message is malformed. */
+function dnsQuestionType(message: Uint8Array): number {
+  const end = dnsQuestionEnd(message);
+  if (end < 0) {
+    return 0;
+  }
+  // QTYPE sits immediately before QCLASS, so it is the last four bytes' first pair.
+  return (message[end - 4] << 8) | message[end - 3];
+}
+
+/**
+ * A NOERROR reply with an empty answer section.
+ *
+ * Used for AAAA: the tunnel carries IPv4 only, so saying "there is no AAAA record"
+ * is the truth, and it makes the client fall back to the A record instead of
+ * dialling an IPv6 address the tun cannot route.
+ */
+function dnsEmptyAnswer(query: Uint8Array): Uint8Array {
+  const questionEnd = dnsQuestionEnd(query);
+  if (questionEnd < 0 || query.length < 12) {
+    const fallback = new Uint8Array(12);
+    fallback.set(query.subarray(0, Math.min(query.length, 12)));
+    fallback[2] = 0x80;
+    fallback[3] = 0x00;
+    return fallback;
+  }
+  const reply = query.slice(0, questionEnd);
+  // QR = 1, keep opcode and RD, clear AA/TC, rcode 0 (NOERROR).
+  reply[2] = (query[2] & 0x79) | 0x80;
+  reply[3] = 0x80;
   reply[6] = 0;
   reply[7] = 0;
   reply[8] = 0;
