@@ -11,7 +11,7 @@ import { vpnExtension, connection } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { TunRelay } from '../proxy/TunRelay';
 import { Hy2Stream } from '../proxy/Hy2Stream';
-import { Store } from '../model/Store';
+import { Store, StoreField } from '../model/Store';
 import { ProxyNode } from '../model/Types';
 import { RelayListener } from '../proxy/TunRelay';
 import { loadCnRanges } from '../model/CnRanges';
@@ -337,6 +337,10 @@ export default class FqVpnExtension extends VpnExtensionAbility {
     }
     this.tunFd = -1;
     AppStorage.setOrCreate('vpnState', 'disconnected');
-    Store.getInstance().save();
+    // This process owns nothing but the traffic counters, so it must not write its
+    // copy of the config back: the page may have imported a subscription while the
+    // tunnel was up, and this Store loaded the file before that happened. Saving
+    // with StoreField.None re-reads the file and only folds in our byte counts.
+    Store.getInstance().save(StoreField.None);
   }
 }
