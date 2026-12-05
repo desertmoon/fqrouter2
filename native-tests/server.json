@@ -1,0 +1,25 @@
+{
+  "log": {"loglevel": "debug"},
+  "inbounds": [{
+    "listen": "127.0.0.1",
+    "port": 18444,
+    "protocol": "vless",
+    "settings": {
+      "clients": [{"id": "7917213a-c22a-4a00-9233-e31b671b4301"}],
+      "decryption": "none"
+    },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "reality",
+      "realitySettings": {
+        "show": true,
+        "dest": "127.0.0.1:18443",
+        "xver": 0,
+        "serverNames": ["localhost"],
+        "privateKey": "6PvtEguhOm-UGo9aSq1wIL-dAApTB05mO5mDCU8T_3E",
+        "shortIds": ["0123456789abcdef"]
+      }
+    }
+  }],
+  "outbounds": [{"protocol": "freedom"}]
+}

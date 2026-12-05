@@ -5,13 +5,37 @@
  * target connection. Everything above this layer (the TUN relay) only sees
  * streams, so adding a protocol means adding one class here.
  *
- * Protocols implemented in ArkTS: VLESS (tcp / tls / ws), HTTP CONNECT, SOCKS5.
- * Hysteria2 needs QUIC, which ArkTS does not expose, so it is rejected with a
- * clear message instead of silently failing.
+ * Protocols implemented in ArkTS: VLESS (tcp / tls / ws / reality), HTTP CONNECT,
+ * SOCKS5. REALITY needs a hand-built ClientHello, so its TLS lives in the native
+ * module. Hysteria2 needs QUIC, which ArkTS does not expose, so it is rejected
+ * with a clear message instead of silently failing.
  */
 import { util } from '@kit.ArkTS';
 import { Stream, utf8, fromUtf8 } from './Stream';
+import { RealityStream } from './RealityStream';
 import { ProxyNode } from '../model/Types';
+
+/** The only flow Xray's REALITY supports today. */
+const VISION_FLOW = 'xtls-rprx-vision';
+
+/** True when the node asks for XTLS Vision framing. */
+export function isVisionFlow(flow: string | undefined): boolean {
+  return flow !== undefined && flow.trim().toLowerCase() === VISION_FLOW;
+}
+
+/**
+ * VLESS addons carrying the flow: protobuf field 1 (Flow, wire type 2) as
+ * `0x0A <len> <utf8>`. The server refuses an empty flow for Vision accounts, so
+ * this message is what tells it we speak the same protocol.
+ */
+function visionAddons(): Uint8Array {
+  const flow = utf8(VISION_FLOW);
+  const addons = new Uint8Array(2 + flow.length);
+  addons[0] = 0x0a;
+  addons[1] = flow.length;
+  addons.set(flow, 2);
+  return addons;
+}
 
 export interface Dialer {
   /** Open a connection to host:port through this proxy. */
@@ -94,9 +118,15 @@ function encodeAddress(host: string): Uint8Array {
 
 export class VlessDialer implements Dialer {
   private node: ProxyNode;
+  private protect: ((fd: number) => Promise<void>) | undefined = undefined;
 
   constructor(node: ProxyNode) {
     this.node = node;
+  }
+
+  /** Set by the VPN extension so REALITY sockets can bypass the TUN. */
+  setProtect(protect: ((fd: number) => Promise<void>) | undefined): void {
+    this.protect = protect;
   }
 
   validate(): string {
@@ -108,7 +138,12 @@ export class VlessDialer implements Dialer {
     }
     const security = (this.node.security ?? 'none').toLowerCase();
     if (security === 'reality') {
-      return '暂不支持 REALITY（需要自定义 TLS 握手）';
+      if (!this.node.publicKey || this.node.publicKey.length === 0) {
+        return 'REALITY 缺少公钥';
+      }
+      if (!this.node.shortId || this.node.shortId.length === 0) {
+        return 'REALITY 缺少 shortId';
+      }
     }
     return '';
   }
@@ -120,6 +155,9 @@ export class VlessDialer implements Dialer {
     }
     const security = (this.node.security ?? 'none').toLowerCase();
     const network = (this.node.network ?? 'tcp').toLowerCase();
+    if (security === 'reality') {
+      return this.dialReality(host, port);
+    }
     const useTls = security === 'tls';
     const serverPort = useTls && network === 'ws' ? this.node.port : this.node.port;
 
@@ -135,6 +173,34 @@ export class VlessDialer implements Dialer {
       await this.upgradeWebSocket(stream);
     }
     await this.sendRequest(stream, host, port);
+    return stream;
+  }
+
+  /**
+   * REALITY runs the handshake natively and then speaks the ordinary VLESS
+   * protocol on top, so everything after the tunnel opens is unchanged.
+   */
+  private async dialReality(host: string, port: number): Promise<Stream> {
+    const sni = this.node.sni && this.node.sni.length > 0 ? this.node.sni : this.node.host;
+    const vision = isVisionFlow(this.node.flow);
+    const stream = await RealityStream.connect({
+      host: this.node.host,
+      port: this.node.port,
+      serverName: sni,
+      publicKey: this.node.publicKey ?? '',
+      shortId: this.node.shortId ?? '',
+      flow: vision ? VISION_FLOW : undefined,
+      uuid: this.node.uuid ?? '',
+      timeoutMs: 15000,
+      protect: this.protect
+    });
+    // reality_client_read already removes the VLESS reply header natively.
+    await this.writeRequest(stream, host, port, vision);
+    if (vision) {
+      // The first Vision block hides the request header we just wrote; payload
+      // must not go out before it.
+      await stream.beginVision();
+    }
     return stream;
   }
 
@@ -161,19 +227,7 @@ export class VlessDialer implements Dialer {
   }
 
   private async sendRequest(stream: Stream, host: string, port: number): Promise<void> {
-    const uuid = uuidToBytes(this.node.uuid ?? '');
-    const address = encodeAddress(host);
-    const header = new Uint8Array(1 + 16 + 1 + 1 + 2 + address.length);
-    let offset = 0;
-    header[offset++] = 0; // version
-    header.set(uuid, offset);
-    offset += 16;
-    header[offset++] = 0; // addons length
-    header[offset++] = 1; // command: TCP
-    header[offset++] = (port >> 8) & 0xff;
-    header[offset++] = port & 0xff;
-    header.set(address, offset);
-    await stream.write(header);
+    await this.writeRequest(stream, host, port, false);
 
     // The server answers with version, addons length, addons.
     const head = await stream.readExactly(2, 15000);
@@ -187,6 +241,34 @@ export class VlessDialer implements Dialer {
     if (addonLength > 0) {
       await stream.readExactly(addonLength, 5000);
     }
+  }
+
+  /**
+   * Write only the VLESS request header. The REALITY transport strips the reply
+   * header inside the native layer, so it must not read it here as well.
+   */
+  private async writeRequest(stream: Stream, host: string, port: number, vision: boolean): Promise<void> {
+    const uuid = uuidToBytes(this.node.uuid ?? '');
+    const address = encodeAddress(host);
+    // A Vision server only accepts clients that declare the flow in the addons,
+    // and it refuses an empty flow outright. The addons are a protobuf message
+    // (field 1 = Flow), prefixed by its length.
+    const addons = vision ? visionAddons() : new Uint8Array(0);
+    const header = new Uint8Array(1 + 16 + 1 + addons.length + 1 + 2 + address.length);
+    let offset = 0;
+    header[offset++] = 0; // version
+    header.set(uuid, offset);
+    offset += 16;
+    header[offset++] = addons.length;
+    if (addons.length > 0) {
+      header.set(addons, offset);
+      offset += addons.length;
+    }
+    header[offset++] = 1; // command: TCP
+    header[offset++] = (port >> 8) & 0xff;
+    header[offset++] = port & 0xff;
+    header.set(address, offset);
+    await stream.write(header);
   }
 }
 

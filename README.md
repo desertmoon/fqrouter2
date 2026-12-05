@@ -12,9 +12,14 @@ fd 传递机制，因此这里改成：
 - **TUN 由系统创建**：`vpnExtension.createVpnConnection(context).create(config)` 返回 TUN 的
   文件描述符（`@ohos.net.vpnExtension`），等价于 Android 的 `VpnService.Builder.establish()`。
 - **协议栈自己实现**：`proxy/` 目录里有 IPv4/IPv6 与 TCP/UDP 报文解析、TCP 状态机、
-  VLESS / HTTP CONNECT / SOCKS5 三种出站握手。没有 QUIC，所以 Hysteria2 节点当前不支持。
-- **不需要 protect 循环**：HarmonyOS 由系统保证扩展进程的出站流量不进 TUN；`protect(fd)`
-  只在需要时对额外 socket 生效。
+  VLESS / HTTP CONNECT / SOCKS5 三种出站握手。
+- **REALITY 与 Hysteria2 走原生模块**：这两个协议都无法用 ArkTS 的网络 API 表达 —— REALITY
+  要在 ClientHello 编码完成后、参与 transcript hash 之前改写 session id，Hysteria2 需要
+  QUIC。它们在 `entry/src/main/cpp` 里用 C 实现，编译成 `libfqreality.so`，通过 NAPI
+  暴露给 ArkTS（见下文「原生模块」）。
+- **TUN 内 socket 必须 protect**：原生传输会先建 socket、调用
+  `VpnConnection.protect(fd)`、再 connect。不这样做的话代理自己的流量会被 TUN 抓回来，
+  隧道自环。
 
 ## 目录
 
@@ -35,7 +40,11 @@ entry/src/main/
       Packet.ets              IP/TCP/UDP 报文解析与构造（含校验和）
       Stream.ets              基于 @ohos.net.socket 的字节流 + TLS
       Dialer.ets              VLESS / HTTP CONNECT / SOCKS5 出站
+      RealityStream.ets       REALITY 隧道的 Stream 封装（调用原生模块）
       TunRelay.ets            TUN 读写与 TCP 连接状态机
+  cpp/
+    reality_core.c/.h         REALITY 握手 + XTLS Vision 编解码（picotls）
+    napi_reality.c            NAPI 封装，阻塞调用全部走 async work
   resources/                  字符串、颜色、图标、页面路由
 ```
 
@@ -81,12 +90,59 @@ error: failed to install bundle. code:9568257 error: fail to verify pkcs7 file.
 **Project Structure → Signing Configs → Automatically generate signature** 重新签名
 （该流程会向华为申请绑定本机 UDID 的调试 profile）。OpenHarmony 设备不受此限制。
 
+## 原生模块
+
+REALITY 与 Hysteria2 的协议实现放在 `entry/src/main/cpp`，编译成
+`entry/libs/arm64-v8a/libfqreality.so`。hvigor 会自动打包 `entry/libs/<abi>/*.so`，
+不需要在 `build-profile.json5` 里加 native 配置。
+
+### 为什么不能用 Go
+
+原本最省事的做法是复用 `../fqrouter/proxy-tools` 的 Go sidecar（xray-core 提供全部协议），
+但这条路在 HarmonyOS 上走不通，三条加载方式都试过：
+
+- `-buildmode=c-shared` + `dlopen` → `initial-exec TLS resolves to dynamic definition`
+  （Go runtime 的 `runtime.tls_g`/`runtime.tlsg` 与 musl 的 ld 冲突；纯 C 的 `__thread`
+  dlopen 正常，所以不是系统禁止 .so TLS）
+- 作为 `DT_NEEDED` 静态链接 → `Signal 11`
+- `-buildmode=c-archive` → 交叉编译产出 96 字节空归档（同命令在 host 上产出 7 MB / 14 个成员）
+
+静态 Go 二进制能在模拟器上跑，但 HarmonyOS 手机不允许普通应用 fork/exec。所以协议实现
+只能是原生 C。
+
+### 依赖
+
+- **picotls**（打了 `ptls_set_client_hello_hook` 补丁，见 `reality_core.c` 顶部注释）
+- **picoquic**（Hysteria2 用，尚未接线）
+- 两者都用 `aarch64-unknown-linux-ohos-clang` 交叉编译成静态库，链接进 `.so`
+
+### 构建
+
+```bash
+NDK=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native
+CC=$NDK/llvm/bin/aarch64-unknown-linux-ohos-clang
+P=/tmp/qs/picotls
+FLAGS="--sysroot=$NDK/sysroot -target aarch64-linux-ohos -O2 -fPIC -D_GNU_SOURCE        -DPTLS_WITHOUT_OPENSSL -DPICOQUIC_WITHOUT_OPENSSL        -I$P/include -I$P/deps/cifra/src -I$P/deps/micro-ecc"
+
+$CC $FLAGS -c -o /tmp/reality_core.o entry/src/main/cpp/reality_core.c
+$CC $FLAGS -c -o /tmp/napi_reality.o entry/src/main/cpp/napi_reality.c
+$CC --sysroot=$NDK/sysroot -target aarch64-linux-ohos -shared -fPIC     -o entry/libs/arm64-v8a/libfqreality.so     /tmp/napi_reality.o /tmp/reality_core.o /tmp/qs/build/libpicotls.a     -lace_napi.z -lhilog_ndk.z -lm -Wl,-z,max-page-size=16384
+```
+
+注意 OHOS 的日志库是 `-lhilog_ndk.z`（没有 `-llog`）。
+
+### 测试
+
+协议逻辑是普通 C，所以在 host 上对着本地 Xray 服务器测，不必每次都上机。见
+`native-tests/README.md`。
+
 ## 支持范围
 
 | 能力 | 状态 |
 | --- | --- |
 | VLESS（tcp / tls / ws） | 已实现 |
-| VLESS + REALITY | 未实现（需要自定义 TLS ClientHello，ArkTS 的 socket 不暴露该层） |
+| VLESS + REALITY | 已实现（原生 picotls + HMAC-SHA512 证书校验） |
+| REALITY + `xtls-rprx-vision` | 已实现（请求头 addons + 双向 padding） |
 | Hysteria2 | 未实现（需要 QUIC） |
 | Shadowsocks（AEAD） | 未实现（`Socks5Dialer` 目前只做出站 SOCKS5，不是 SS 协议） |
 | HTTP CONNECT | 已实现 |

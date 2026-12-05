@@ -89,6 +89,12 @@ export default class FqVpnExtension extends VpnExtensionAbility {
         AppStorage.setOrCreate('vpnError', message);
       };
       this.relay = new TunRelay(listener);
+      // REALITY sockets are created natively, so they must be protected before
+      // they connect or the proxy's own traffic re-enters the TUN.
+      const vpnConnection = this.vpnConnection;
+      this.relay.setProtect(async (fd: number): Promise<void> => {
+        await vpnConnection.protect(fd);
+      });
       this.relay.setNode(node);
       this.relay.start(this.tunFd);
     } catch (e) {

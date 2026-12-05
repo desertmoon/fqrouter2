@@ -11,7 +11,7 @@
  */
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { Dialer, createDialer } from './Dialer';
+import { Dialer, createDialer, VlessDialer } from './Dialer';
 import { Stream } from './Stream';
 import {
   IpPacket, TcpSegment, UdpDatagram,
@@ -71,6 +71,12 @@ export interface RelayListener {
 
 export class TunRelay {
   private fd: number = -1;
+  /**
+   * VpnConnection.protect(). Native transports must call this on their raw socket
+   * before connecting, otherwise the proxy's own packets are captured by the TUN
+   * and the tunnel loops on itself.
+   */
+  private protect: ((fd: number) => Promise<void>) | undefined = undefined;
   private dialer: Dialer | undefined = undefined;
   private node: ProxyNode | undefined = undefined;
   private connections: Map<string, TcpConnection> = new Map<string, TcpConnection>();
@@ -85,6 +91,17 @@ export class TunRelay {
   setNode(node: ProxyNode): void {
     this.node = node;
     this.dialer = createDialer(node);
+    if (this.dialer instanceof VlessDialer) {
+      this.dialer.setProtect(this.protect);
+    }
+  }
+
+  /** Installed before setNode() so the dialer can protect its sockets. */
+  setProtect(protect: (fd: number) => Promise<void>): void {
+    this.protect = protect;
+    if (this.dialer instanceof VlessDialer) {
+      this.dialer.setProtect(protect);
+    }
   }
 
   /** Start pumping packets. Resolves once the loop has been scheduled. */
