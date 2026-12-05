@@ -5,16 +5,21 @@
  */
 import { common, Want } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
-import { vpnExtension } from '@kit.NetworkKit';
+import { connection, vpnExtension } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Store } from '../model/Store';
 import { describeNode, ProxyNode, ProxyType, Subscription } from '../model/Types';
 import { SubscriptionService, ImportResult } from '../model/SubscriptionService';
 import { createDialer } from '../proxy/Dialer';
+import { isIpLiteral, resolveHostAddresses } from '../model/HostResolver';
 
 const DOMAIN = 0xF000;
 const TAG = 'fqrouter2-ui';
+/** How long after connecting the VPN net is allowed to not exist yet. */
+const VPN_SETTLE_MS = 4000;
+/** Consecutive one-second checks with no VPN bearer before believing it. */
+const VPN_MISSING_CHECKS = 3;
 
 @Entry
 @Component
@@ -33,6 +38,10 @@ struct Index {
   private store: Store = Store.getInstance();
   private context: common.UIAbilityContext | undefined = undefined;
   private pollTimer: number = -1;
+  /** When the current "connected" state was first observed, 0 when settled. */
+  private connectedAt: number = 0;
+  /** Consecutive checks that found no VPN bearer. */
+  private missingChecks: number = 0;
 
   aboutToAppear(): void {
     this.context = getContext(this) as common.UIAbilityContext;
@@ -72,10 +81,66 @@ struct Index {
         this.trafficText = Store.formatBytes(traffic);
         dirty = true;
       }
+      // AppStorage only carries what the extension managed to write before it
+      // went away: when the process is killed (by the system, or a crash) it
+      // never gets to report anything, so the page kept claiming "已连接" over a
+      // tunnel that no longer existed. The TUN interface is the ground truth —
+      // if it is gone, the tunnel is gone, whatever the last reported state was.
+      if (this.vpnState === 'connected') {
+        if (this.vpnInterfacePresent()) {
+          this.missingChecks = 0;
+          this.connectedAt = 0;
+        } else if (this.connectedAt === 0) {
+          // The network stack registers the VPN net a moment after create()
+          // returns, so the first checks after connecting see no bearer and
+          // must not be read as "the tunnel died".
+          this.connectedAt = Date.now();
+          this.missingChecks = 0;
+        } else if (Date.now() - this.connectedAt > VPN_SETTLE_MS) {
+          this.missingChecks++;
+          if (this.missingChecks >= VPN_MISSING_CHECKS) {
+            hilog.warn(DOMAIN, TAG, 'vpn interface disappeared, marking the tunnel as disconnected');
+            this.vpnState = 'disconnected';
+            this.vpnEnabled = false;
+            this.errorText = 'VPN 已断开';
+            AppStorage.setOrCreate('vpnState', 'disconnected');
+            AppStorage.setOrCreate('vpnError', this.errorText);
+            this.store.setEnabled(false);
+            this.missingChecks = 0;
+            this.connectedAt = 0;
+            dirty = true;
+          }
+        }
+      }
       if (dirty) {
         this.updateStatus();
       }
     }, 1000);
+  }
+
+  /**
+   * Whether a VPN bearer network is still up.
+   *
+   * The extension names its interface multitun-vpnN, but the numbering depends
+   * on how many VPNs came before it, so the bearer type is what gets checked
+   * rather than the name. Any failure to ask is reported as "present": a
+   * transient error must not tear down a working tunnel in the UI.
+   */
+  private vpnInterfacePresent(): boolean {
+    try {
+      const nets = connection.getAllNetsSync();
+      for (const net of nets) {
+        const capabilities = connection.getNetCapabilitiesSync(net);
+        if (capabilities.bearerTypes.indexOf(connection.NetBearType.BEARER_VPN) >= 0) {
+          return true;
+        }
+      }
+      return false;
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'could not list networks: %{public}s', err.message ?? JSON.stringify(e));
+      return true;
+    }
   }
 
   private reload(): void {
@@ -109,6 +174,26 @@ struct Index {
     this.trafficText = Store.formatBytes(total);
   }
 
+  /**
+   * Cache the node's IPv4 addresses before the tunnel takes over DNS.
+   *
+   * The VPN extension runs behind the TUN it creates, so any name lookup it does
+   * travels through that tunnel and deadlocks: the tunnel needs the address to
+   * come up, and the lookup needs the tunnel to reach a resolver. Doing it here,
+   * in the UI process on the physical network, breaks the cycle.
+   */
+  private async resolveNodeHost(node: ProxyNode): Promise<void> {
+    if (isIpLiteral(node.host)) {
+      return;
+    }
+    const found = await resolveHostAddresses(node.host);
+    if (found.length === 0) {
+      return;
+    }
+    node.resolvedHosts = found;
+    this.store.updateNode(node);
+  }
+
   /** Ask the system to start our VPN extension ability. */
   private async connect(): Promise<void> {
     if (this.selected < 0 || this.selected >= this.nodes.length) {
@@ -126,6 +211,11 @@ struct Index {
     try {
       this.store.selectNode(this.selected);
       this.store.setEnabled(true);
+      // Resolve the node name here, in the UI process, while the physical network
+      // still answers DNS. The extension runs behind the TUN and cannot look names
+      // up at all: its queries go through the tunnel it is trying to build, so it
+      // times out with EAI_AGAIN and the node is never dialled.
+      await this.resolveNodeHost(node);
       const want: Want = {
         bundleName: 'fq.router2.app',
         moduleName: 'entry',
@@ -156,7 +246,14 @@ struct Index {
       } else {
         this.vpnState = 'connected';
         this.vpnEnabled = true;
+        // The extension writes vpnError when it fails and nobody clears it
+        // afterwards, so a tunnel that is now healthy kept showing the message
+        // from the previous attempt right under "已连接".
+        this.errorText = '';
         AppStorage.setOrCreate('vpnState', 'connected');
+        AppStorage.setOrCreate('vpnError', '');
+        this.connectedAt = 0;
+        this.missingChecks = 0;
       }
     } catch (e) {
       const err = e as BusinessError;
@@ -171,6 +268,30 @@ struct Index {
     }
   }
 
+  /**
+   * Select a node, restarting the tunnel when one is already up.
+   *
+   * The extension reads the node once, when it starts, and keeps that snapshot
+   * for the life of the TUN. Saving a new selection without restarting leaves
+   * the old node carrying the traffic while the UI claims otherwise, so a
+   * switch while connected is a disconnect followed by a connect.
+   */
+  private async selectNode(index: number): Promise<void> {
+    if (index === this.selected || this.busy) {
+      return;
+    }
+    const wasEnabled = this.vpnEnabled;
+    this.selected = index;
+    this.store.selectNode(index);
+    if (!wasEnabled) {
+      this.updateStatus();
+      return;
+    }
+    hilog.info(DOMAIN, TAG, 'node switched while connected, restarting the tunnel');
+    await this.disconnect();
+    await this.connect();
+  }
+
   private async disconnect(): Promise<void> {
     this.busy = true;
     try {
@@ -182,6 +303,8 @@ struct Index {
     this.store.setEnabled(false);
     this.vpnEnabled = false;
     this.vpnState = 'disconnected';
+    this.connectedAt = 0;
+    this.missingChecks = 0;
     AppStorage.setOrCreate('vpnState', 'disconnected');
     this.busy = false;
     this.updateStatus();
@@ -297,8 +420,7 @@ struct Index {
             .backgroundColor(Color.White)
             .borderRadius(12)
             .onClick(() => {
-              this.selected = index;
-              this.store.selectNode(index);
+              this.selectNode(index);
             })
           }
         }, (node: ProxyNode) => node.id)

@@ -42,6 +42,8 @@ interface RealityNative {
   close(handle: number): Promise<void>;
 
   socketFd(handle: number): number;
+
+  eof(handle: number): number;
 }
 
 const native: RealityNative = realityNative as RealityNative;
@@ -76,6 +78,9 @@ export class RealityStream extends Stream {
       throw new Error('REALITY: native create failed');
     }
     stream.handle = handle;
+    // DIAG: pair this with the "handle closed" line to spot native handle leaks.
+    hilog.info(DOMAIN, TAG, 'handle %{public}d open for %{public}s:%{public}d',
+      handle, options.host, options.port);
     try {
       await native.openSocket(handle);
       const fd = native.socketFd(handle);
@@ -148,12 +153,26 @@ export class RealityStream extends Stream {
     return this.closedNative;
   }
 
+  /**
+   * Whether the peer already closed the tunnel. A read that returns no bytes only
+   * means its timeout expired, so the relay polls with a short timeout and asks
+   * this to decide between "nothing yet" and "the flow is over".
+   */
+  get peerClosed(): boolean {
+    if (this.closedNative) {
+      return true;
+    }
+    return native.eof(this.handle) !== 0;
+  }
+
   async close(): Promise<void> {
     if (this.closedNative) {
       return;
     }
     this.closedNative = true;
     if (this.handle >= 0) {
+      // DIAG: every open needs a matching close or the 256 slot native table fills up.
+      hilog.info(DOMAIN, TAG, 'handle %{public}d closed', this.handle);
       try {
         await native.close(this.handle);
       } catch (e) {

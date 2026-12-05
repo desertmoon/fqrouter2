@@ -15,3 +15,5 @@ local.properties
 
 # 本机签名配置（含 DevEco 加密口令），由 Studio 的自动签名生成，不入库
 build-profile.local.json5
+# 本机签名材料（证书、私钥容器、profile），绝不入库
+/signing/

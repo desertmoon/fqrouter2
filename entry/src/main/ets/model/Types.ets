@@ -2,7 +2,7 @@
  * Proxy / subscription data model shared by the UI and the VPN extension.
  */
 
-export type ProxyType = 'VLESS' | 'Hysteria2' | 'Shadowsocks' | 'HTTP';
+export type ProxyType = 'VLESS' | 'Hysteria2' | 'Shadowsocks' | 'HTTP' | 'VMess';
 
 /** A single proxy node, mirroring the fields fqrouter3 stores in private_servers. */
 export interface ProxyNode {
@@ -13,7 +13,7 @@ export interface ProxyNode {
   host: string;
   port: number;
 
-  // VLESS
+  // VLESS / VMess
   uuid?: string;
   flow?: string;
   network?: string;
@@ -42,6 +42,19 @@ export interface ProxyNode {
   // shared
   pinSha256?: string;
   insecure?: boolean;
+
+  /**
+   * IPv4 literals for `host`, resolved *before* the tunnel comes up.
+   *
+   * Once the TUN is installed every name lookup made inside this process is
+   * captured by our own relay: the query goes out on a protected socket and the
+   * answer is written back into the TUN, which measured ~4 s per round trip and
+   * made the system resolver give up with EAI_AGAIN. The native dialers therefore
+   * receive these addresses instead of the name, while `host` is still used for SNI.
+   * Several entries are kept because a GSLB answer can point at a node that does
+   * not answer QUIC; the dialer walks the list until one handshake succeeds.
+   */
+  resolvedHosts?: string[];
 
   /** Set when the node came from a subscription; lets a refresh replace it exactly. */
   subscriptionId?: string;

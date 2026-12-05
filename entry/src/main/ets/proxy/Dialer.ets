@@ -11,9 +11,15 @@
  * with a clear message instead of silently failing.
  */
 import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Stream, utf8, fromUtf8 } from './Stream';
 import { RealityStream } from './RealityStream';
+import { Hy2Dialer } from './Hy2Dialer';
+import { VmessDialer } from './VmessDialer';
 import { ProxyNode } from '../model/Types';
+
+const DOMAIN = 0xF000;
+const TAG = 'fqrouter2-dialer';
 
 /** The only flow Xray's REALITY supports today. */
 const VISION_FLOW = 'xtls-rprx-vision';
@@ -148,6 +154,30 @@ export class VlessDialer implements Dialer {
     return '';
   }
 
+  /**
+   * Addresses worth trying for this node, most-likely first.
+   *
+   * The address resolved before the tunnel came up goes first (a lookup made
+   * inside the tunnel is captured by our own relay and times the system resolver
+   * out), but the host name is always kept as the last candidate: providers
+   * front these endpoints with GSLB, so a cached answer goes stale within
+   * minutes and then times out while a fresh lookup would have succeeded.
+   */
+  private candidateEndpoints(): string[] {
+    const list: string[] = [];
+    if (this.node.resolvedHosts !== undefined) {
+      for (const address of this.node.resolvedHosts) {
+        if (!list.includes(address)) {
+          list.push(address);
+        }
+      }
+    }
+    if (!list.includes(this.node.host)) {
+      list.push(this.node.host);
+    }
+    return list;
+  }
+
   async dial(host: string, port: number): Promise<Stream> {
     const error = this.validate();
     if (error.length > 0) {
@@ -159,21 +189,35 @@ export class VlessDialer implements Dialer {
       return this.dialReality(host, port);
     }
     const useTls = security === 'tls';
-    const serverPort = useTls && network === 'ws' ? this.node.port : this.node.port;
+    const serverPort = this.node.port;
 
-    const stream = await Stream.connectTcp(this.node.host, serverPort, 15000);
-    if (useTls) {
-      await stream.startTls(
-        this.node.sni && this.node.sni.length > 0 ? this.node.sni : this.node.host,
-        splitList(this.node.alpn ?? ''),
-        this.node.insecure === true
-      );
+    let lastError: Error = new Error('VLESS: no candidate address');
+    for (const endpoint of this.candidateEndpoints()) {
+      let stream: Stream | undefined = undefined;
+      try {
+        stream = await Stream.connectTcp(endpoint, serverPort, 15000, this.protect);
+        if (useTls) {
+          await stream.startTls(
+            this.node.sni && this.node.sni.length > 0 ? this.node.sni : this.node.host,
+            splitList(this.node.alpn ?? ''),
+            this.node.insecure === true
+          );
+        }
+        if (network === 'ws') {
+          await this.upgradeWebSocket(stream);
+        }
+        await this.sendRequest(stream, host, port);
+        return stream;
+      } catch (e) {
+        lastError = e instanceof Error ? e : new Error(String(e));
+        hilog.warn(DOMAIN, TAG, 'vless dial via %{public}s:%{public}d failed: %{public}s',
+          endpoint, serverPort, lastError.message);
+        if (stream !== undefined) {
+          await stream.close().catch((_e: Object) => {});
+        }
+      }
     }
-    if (network === 'ws') {
-      await this.upgradeWebSocket(stream);
-    }
-    await this.sendRequest(stream, host, port);
-    return stream;
+    throw lastError;
   }
 
   /**
@@ -183,25 +227,49 @@ export class VlessDialer implements Dialer {
   private async dialReality(host: string, port: number): Promise<Stream> {
     const sni = this.node.sni && this.node.sni.length > 0 ? this.node.sni : this.node.host;
     const vision = isVisionFlow(this.node.flow);
-    const stream = await RealityStream.connect({
-      host: this.node.host,
-      port: this.node.port,
-      serverName: sni,
-      publicKey: this.node.publicKey ?? '',
-      shortId: this.node.shortId ?? '',
-      flow: vision ? VISION_FLOW : undefined,
-      uuid: this.node.uuid ?? '',
-      timeoutMs: 15000,
-      protect: this.protect
-    });
-    // reality_client_read already removes the VLESS reply header natively.
-    await this.writeRequest(stream, host, port, vision);
-    if (vision) {
-      // The first Vision block hides the request header we just wrote; payload
-      // must not go out before it.
-      await stream.beginVision();
+    // Same reason as in dial(): the REALITY handshake must not depend on a name
+    // lookup performed after the TUN took over DNS for this process. The host
+    // name stays in the candidate list for the GSLB case described there.
+    let lastError: Error = new Error('REALITY: no candidate address');
+    for (const endpoint of this.candidateEndpoints()) {
+      let stream: RealityStream | undefined = undefined;
+      try {
+        stream = await RealityStream.connect({
+          host: endpoint,
+          port: this.node.port,
+          serverName: sni,
+          publicKey: this.node.publicKey ?? '',
+          shortId: this.node.shortId ?? '',
+          flow: vision ? VISION_FLOW : undefined,
+          uuid: this.node.uuid ?? '',
+          timeoutMs: 15000,
+          protect: this.protect
+        });
+        // Xray's VLESS outbound writes the request header to the plain buffer writer
+        // and only then wraps the connection in a VisionWriter, so the header travels
+        // as ordinary TLS application data and the padding starts with the first
+        // payload byte. Doing it the other way round (Vision first) makes the server
+        // see a padded block where it still expects the header, and it answers with
+        // a RST.
+        await this.writeRequest(stream, host, port, vision);
+        if (vision) {
+          await stream.beginVision();
+        }
+        return stream;
+      } catch (e) {
+        lastError = e instanceof Error ? e : new Error(`REALITY: ${JSON.stringify(e)}`);
+        hilog.warn(DOMAIN, TAG, 'reality dial via %{public}s:%{public}d failed: %{public}s',
+          endpoint, this.node.port, lastError.message);
+        if (stream !== undefined) {
+          // The native handle table only has a fixed number of slots. A stream
+          // that fails after the handshake has to be released here, otherwise a
+          // page full of failed dials exhausts it and every later connection dies
+          // with "too many REALITY connections".
+          await stream.close().catch((_e: Object) => {});
+        }
+      }
     }
-    return stream;
+    throw lastError;
   }
 
   /** Perform the WebSocket upgrade the VLESS server expects. */
@@ -224,23 +292,21 @@ export class VlessDialer implements Dialer {
     if (!head.startsWith('HTTP/1.1 101') && !head.startsWith('HTTP/1.0 101')) {
       throw new Error(`websocket upgrade rejected: ${head.split('\r\n')[0]}`);
     }
+    // Everything after the 101 is framed. The upgrade response and the first
+    // frame usually arrive in one segment, so this has to happen before any
+    // further read, otherwise those bytes are handed out as raw payload.
+    stream.enableWebSocket();
   }
 
   private async sendRequest(stream: Stream, host: string, port: number): Promise<void> {
     await this.writeRequest(stream, host, port, false);
 
-    // The server answers with version, addons length, addons.
-    const head = await stream.readExactly(2, 15000);
-    if (head.length < 2) {
-      throw new Error('VLESS server closed before replying');
-    }
-    if (head[0] !== 0) {
-      throw new Error(`unexpected VLESS version ${head[0]}`);
-    }
-    const addonLength = head[1];
-    if (addonLength > 0) {
-      await stream.readExactly(addonLength, 5000);
-    }
+    // The server answers with version, addons length, addons - but not before it
+    // has something to forward. Xray buffers that header and flushes it with the
+    // first response payload, so reading it here would block until the timeout
+    // and then report a healthy node as "closed before replying". The stream
+    // strips the header from the first reply instead; see expectVlessResponseHeader().
+    stream.expectVlessResponseHeader();
   }
 
   /**
@@ -388,7 +454,9 @@ export function createDialer(node: ProxyNode): Dialer {
     case 'Shadowsocks':
       return new Socks5Dialer(node);
     case 'Hysteria2':
-      throw new Error('Hysteria2 需要 QUIC，当前 ArkTS 运行时未提供');
+      return new Hy2Dialer(node);
+    case 'VMess':
+      return new VmessDialer(node);
     default:
       throw new Error(`不支持的协议 ${node.type}`);
   }
@@ -413,19 +481,43 @@ function base64Random(count: number): string {
   return new util.Base64Helper().encodeToStringSync(bytes);
 }
 
-/** Read up to the blank line that ends an HTTP response head. */
+/**
+ * Read up to the blank line that ends an HTTP response head.
+ *
+ * A single read can return the head *and* the first bytes of whatever follows
+ * it, and those bytes are already part of the tunnelled protocol. They are put
+ * back into the stream here; dropping them truncates the first frame, which the
+ * far end can only report as a protocol error much later.
+ */
 async function readHttpHead(stream: Stream, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs;
-  let text = '';
+  let buffer = new Uint8Array(0);
   while (Date.now() < deadline) {
     const chunk = await stream.readSome(4096, Math.max(100, deadline - Date.now()));
     if (chunk.length === 0) {
       break;
     }
-    text += fromUtf8(chunk);
-    if (text.includes('\r\n\r\n')) {
-      break;
+    const merged = new Uint8Array(buffer.length + chunk.length);
+    merged.set(buffer, 0);
+    merged.set(chunk, buffer.length);
+    buffer = merged;
+    const end = findHeadEnd(buffer);
+    if (end >= 0) {
+      if (end < buffer.length) {
+        stream.pushBack(buffer.slice(end));
+      }
+      return fromUtf8(buffer.slice(0, end));
     }
   }
-  return text;
+  return fromUtf8(buffer);
+}
+
+/** Byte offset just past the CRLFCRLF that terminates an HTTP head, or -1. */
+function findHeadEnd(buffer: Uint8Array): number {
+  for (let i = 0; i + 3 < buffer.length; i++) {
+    if (buffer[i] === 13 && buffer[i + 1] === 10 && buffer[i + 2] === 13 && buffer[i + 3] === 10) {
+      return i + 4;
+    }
+  }
+  return -1;
 }

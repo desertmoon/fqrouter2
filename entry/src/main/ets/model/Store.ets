@@ -121,6 +121,22 @@ export class Store {
     this.save();
   }
 
+  /**
+   * Persist a node's freshly resolved addresses.
+   *
+   * The address cache has to survive into the VPN extension process, which reads
+   * the store from disk; keeping it only in this process's copy would be lost the
+   * moment the extension starts.
+   */
+  updateNode(node: ProxyNode): void {
+    const index = this.config.nodes.findIndex((candidate: ProxyNode) => candidate.id === node.id);
+    if (index < 0) {
+      return;
+    }
+    this.config.nodes[index] = node;
+    this.save();
+  }
+
   setEnabled(enabled: boolean): void {
     this.config.enabled = enabled;
     this.save();

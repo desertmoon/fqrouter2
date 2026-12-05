@@ -10,6 +10,7 @@
 #include "reality_core.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -24,6 +25,37 @@
 
 #include "picotls.h"
 #include "picotls/minicrypto.h"
+
+#include <hilog/log.h>
+
+/* Provided by the patched picotls build: on an authentication failure it probes
+ * the neighbouring record sequence numbers, and adopts a neighbouring counter
+ * when exactly that one authenticates the record. */
+extern __thread int ptls_debug_seq_probe[17];
+extern __thread uint64_t ptls_debug_seq_value;
+extern __thread unsigned ptls_debug_resyncs;
+extern __thread uint64_t ptls_debug_last_seq;
+extern __thread int ptls_debug_resync_hit;
+
+/* Which epoch the receive key belongs to, how often it was installed, and how
+ * many KeyUpdate messages the peer sent: a record that fails to authenticate
+ * with every neighbouring counter is almost always a key from another epoch. */
+extern int ptls_debug_dec_epoch;
+extern unsigned ptls_debug_key_setups;
+extern unsigned ptls_debug_keyupdates;
+
+/* Read-path tracing. The record sequence number is the only state that can make
+ * a perfectly framed record fail to decrypt, so every recv is logged with what
+ * the decoder actually consumed. */
+static void rc_log(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0xF000, "reality", "%{public}s", buf);
+}
 
 #define REALITY_VERSION_X 26
 #define REALITY_VERSION_Y 3
@@ -53,12 +85,31 @@ struct reality_client {
     ptls_context_t tlsctx;
     ptls_handshake_properties_t props;
     int handshake_done;
+    /* Bytes that arrived in the same read() as the end of the handshake but that
+     * picotls did not consume. ptls_handshake() reports them through *inlen and
+     * they are already encrypted with the application traffic key, so dropping
+     * them shifts the read record sequence number by one and every later record
+     * fails to decrypt (alert 20). They are prepended to the next read instead. */
+    uint8_t prefetch[16384];
+    size_t prefetch_len;
     /* Decrypted bytes that did not fit into the caller's buffer. TLS records are
      * decrypted as a whole, so a read must never drop the tail. */
     uint8_t pending[65536];
     size_t pending_len;
-    /* VLESS replies with version + addon length + addons before any payload. */
+    /* VLESS replies with version + addon length + addons before any payload. The
+     * header can straddle two TLS records, so the raw plaintext is accumulated
+     * here until its length is known; pending must stay payload-only, otherwise
+     * the second record would overwrite the bytes the first one contributed. */
     int response_header_done;
+    uint8_t header_buf[512];
+    size_t header_len;
+    /* Set once the peer closed the connection or the TLS stream ended, so a read
+     * that returns 0 can be told apart from a read that simply timed out. */
+    int eof;
+    /* How many readers are inside reality_client_read() right now. The mutex is
+     * dropped around recv(), so a second reader can slip in and steal half a
+     * TLS record; this counter is what makes that visible in the log. */
+    int readers;
     /* XTLS Vision ("xtls-rprx-vision") framing state. The server only speaks plain
      * VLESS when the client leaves flow empty, but every node in the wild sets it,
      * so we have to pad writes and strip padding on reads ourselves. */
@@ -74,10 +125,55 @@ struct reality_client {
     /* Bytes that unpadding could not consume yet (a block split across reads). */
     uint8_t vision_in[131072];
     size_t vision_in_len;
+    /* Set when either side ended the padded phase with CommandPaddingDirect.
+     * XTLS keeps one such flag per direction (UplinkWriterDirectCopy vs
+     * DownlinkReaderDirectCopy in Xray's TrafficState) because announcing Direct
+     * only ends the padded phase for what *we* send: the peer keeps padding its
+     * own replies until it decides to switch too. A single shared flag made a
+     * write that switched to direct copy also send unread inbound bytes down the
+     * bypass path, and vice versa.
+     *
+     * Reads that bypass ptls_receive and writes that bypass ptls_send are what
+     * keeps alert 20 (bad_record_mac) away from REALITY nodes with
+     * flow=xtls-rprx-vision: once direct copy starts the bytes are the inner TLS
+     * stream verbatim and picotls must not see them. */
+    int direct_write;
+    int direct_read;
+    /* Xray only announces CommandPaddingDirect once XtlsFilterTls has parsed the
+     * inner TLS 1.3 ServerHello and set trafficState.EnableXtls. Announcing it
+     * earlier makes the peer switch its reader to raw copy while we are still
+     * mid-handshake, and every following record then fails to authenticate (the
+     * browser reports ERR_SSL_BAD_RECORD_MAC_ALERT). The filter therefore runs on
+     * the payload we hand upwards, and this flag is what the write path consults
+     * before it is allowed to end the padded phase. */
+    int enable_xtls;
+    /* Set once CommandPaddingEnd has gone out. The peer drops its unpadding
+     * state machine at that point, so every later write must be a plain TLS
+     * record with no Vision framing — sending more padded blocks would hand it
+     * bytes it no longer unframes (ERR_SSL_BAD_RECORD_MAC_ALERT under load). */
+    int padding_done;
+    /* XtlsFilterTls state: how many more uplink records are worth scanning, and
+     * what the ServerHello told us. Xray stops filtering once it has seen a TLS
+     * 1.2+ ServerHello, because the decision (EnableXtls) is final at that point. */
+    int packets_to_filter;
+    int is_tls;
+    int is_tls12_or_above;
+    uint16_t tls_cipher;
+    int32_t remaining_server_hello;
+    /* Set together with direct_read. Xray calls SuppressOuterCloseNotify at that
+     * point: closing the outer TLS instance would emit a close_notify that the
+     * peer, now in raw copy mode, would read as part of the inner TLS stream and
+     * reject with BAD_RECORD_MAC. Nothing here sends outer alerts after the
+     * handshake, so this only documents (and guards) that invariant. */
+    int suppress_outer_close;
     /* picotls keeps raw pointers to these for the lifetime of the connection, so
      * they cannot be locals of reality_client_handshake(). */
     reality_auth_t auth;
     reality_verify_t verifier;
+    /* Every napi entry point runs on its own libuv worker thread, so a read and a
+     * write of the same relay connection really can overlap. ptls_t is not thread
+     * safe (and both directions touch pending/vision state), so serialise them. */
+    pthread_mutex_t lock;
 };
 
 static reality_auth_t *g_auth; /* one REALITY connection is handshaking at a time */
@@ -406,7 +502,15 @@ static int send_all(int fd, const uint8_t *data, size_t length)
     size_t written = 0;
     while (written < length) {
         ssize_t n = send(fd, data + written, length - written, 0);
-        if (n <= 0)
+        if (n < 0) {
+            /* On Android the socket can be interrupted by a signal at any point,
+             * or briefly report EAGAIN even though we set SO_SNDTIMEO above.
+             * Either way this is not a fatal error - just retry. */
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            return -1;
+        }
+        if (n == 0)
             return -1;
         written += (size_t)n;
     }
@@ -432,6 +536,7 @@ reality_client_t *reality_client_new(const reality_config_t *config, char *error
         return NULL;
     }
     client->fd = -1;
+    pthread_mutex_init(&client->lock, NULL);
     /* the caller is free to release its strings right after this call */
     client->config.host = dup_string(config->host);
     client->config.server_name = dup_string(config->server_name);
@@ -528,9 +633,11 @@ int reality_client_handshake(reality_client_t *client, int timeout_ms, char *err
         }
         uint8_t in[16384];
         ssize_t n = recv(client->fd, in, sizeof(in), 0);
+        if (n < 0 && errno == EINTR)
+            continue; /* a signal, not the peer: keep waiting */
         if (n <= 0) {
             g_auth = NULL;
-            set_error(error, error_size, "recv failed during handshake (%zd)", n);
+            set_error(error, error_size, "recv failed during handshake (%zd) errno %d", n, errno);
             ptls_buffer_dispose(&sendbuf);
             ptls_buffer_dispose(&recvbuf);
             return -1;
@@ -542,6 +649,18 @@ int reality_client_handshake(reality_client_t *client, int timeout_ms, char *err
             off += avail;
             if (ret == 0) {
                 client->handshake_done = 1;
+                /* Everything picotls did not swallow is application data that
+                 * arrived in the same segment (typically the server's first
+                 * response). It is already protected with the application key,
+                 * so it has to go through the normal read path; losing it would
+                 * desynchronise the read sequence number. */
+                size_t leftover = (size_t)n - off;
+                if (leftover > 0 && leftover <= sizeof(client->prefetch)) {
+                    memcpy(client->prefetch, in + off, leftover);
+                    client->prefetch_len = leftover;
+                }
+                rc_log("hs done: n=%zd off=%zu leftover=%zu first=[%02x %02x %02x]", n, off, leftover,
+                       leftover > 0 ? in[off] : 0, leftover > 1 ? in[off + 1] : 0, leftover > 2 ? in[off + 2] : 0);
                 break;
             }
             if (ret != PTLS_ERROR_IN_PROGRESS) {
@@ -591,6 +710,11 @@ int reality_client_handshake(reality_client_t *client, int timeout_ms, char *err
  */
 #define VISION_COMMAND_CONTINUE 0x00
 #define VISION_COMMAND_END 0x01
+/* Direct is what a TLS 1.3 peer sends instead of End once XTLS is enabled: the
+ * padded framing stops *and* the outer TLS layer stops with it. Everything the
+ * peer writes after this block is the inner TLS stream verbatim, so it must not
+ * be handed to ptls_receive any more. */
+#define VISION_COMMAND_DIRECT 0x02
 #define VISION_TESTSEED_LONG_CONTENT 900
 #define VISION_TESTSEED_LONG_RAND 500
 #define VISION_TESTSEED_LONG_BASE 900
@@ -606,9 +730,90 @@ static uint32_t vision_random_below(uint32_t limit)
     return value % limit;
 }
 
+/* Xray's IsCompleteRecord: true only when the buffer holds whole TLS records and
+ * nothing else. Announcing CommandPaddingDirect on a partial record would tell
+ * the peer to stop decoding at a boundary it has not reached yet. */
+static int vision_is_complete_record(const uint8_t *data, size_t length)
+{
+    size_t off = 0;
+    if (length == 0)
+        return 0;
+    while (off < length) {
+        if (off + 5 > length)
+            return 0;
+        if (data[off] != 0x17 || data[off + 1] != 0x03 || data[off + 2] != 0x03)
+            return 0;
+        size_t record = ((size_t)data[off + 3] << 8) | data[off + 4];
+        if (off + 5 + record > length)
+            return 0;
+        off += 5 + record;
+    }
+    return off == length;
+}
+
+/* Xray's XtlsFilterTls, run on the payload travelling upwards. It looks for the
+ * inner TLS ServerHello, records the negotiated cipher suite, and turns on
+ * EnableXtls only when the peer selected TLS 1.3 with a suite that supports the
+ * direct copy mode. Everything here is a heuristic on purpose: it mirrors what
+ * the server does, so both ends agree on when the padded phase may end. */
+static void vision_filter_tls(reality_client_t *client, const uint8_t *data, size_t length)
+{
+    static const uint8_t tls13_supported_versions[6] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
+    if (client->packets_to_filter <= 0 || length < 6)
+        return;
+    --client->packets_to_filter;
+
+    if (data[0] == 0x16 && data[1] == 0x03 && data[2] == 0x03 && data[5] == 0x02) {
+        /* ServerHello: the record length is a good enough bound for the handshake
+         * message we still have to scan. */
+        client->remaining_server_hello = (int32_t)(((size_t)data[3] << 8) | data[4]) + 5;
+        client->is_tls12_or_above = 1;
+        client->is_tls = 1;
+        if (length >= 79 && client->remaining_server_hello >= 79) {
+            size_t session_id_len = data[43];
+            if (43 + session_id_len + 3 <= length)
+                client->tls_cipher = (uint16_t)(((uint16_t)data[43 + session_id_len + 1] << 8) |
+                                                data[43 + session_id_len + 2]);
+        }
+    } else if (data[0] == 0x16 && data[1] == 0x03 && length >= 6 && data[5] == 0x01) {
+        client->is_tls = 1;
+    }
+
+    if (client->remaining_server_hello > 0) {
+        size_t end = (size_t)client->remaining_server_hello;
+        if (end > length)
+            end = length;
+        client->remaining_server_hello -= (int32_t)length;
+        int found = 0;
+        for (size_t i = 0; i + sizeof(tls13_supported_versions) <= end; ++i) {
+            if (memcmp(data + i, tls13_supported_versions, sizeof(tls13_supported_versions)) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        if (found) {
+            /* TLS_AES_128_CCM_8_SHA256 cannot be used with direct copy: it has no
+             * room for the record overhead the switch relies on. */
+            if (client->tls_cipher != 0x1305)
+                client->enable_xtls = 1;
+            client->packets_to_filter = 0;
+            rc_log("xtls filter c=%p tls13 cipher=0x%04x enable=%d", (void *)client, client->tls_cipher,
+                   client->enable_xtls);
+            return;
+        }
+        if (client->remaining_server_hello <= 0) {
+            client->packets_to_filter = 0;
+            rc_log("xtls filter c=%p tls12, padded phase stays", (void *)client);
+            return;
+        }
+    }
+}
+
+
 /* Emit one Vision block. `content` may be NULL when only the user id and padding
- * have to be sent, which is what hides the VLESS request header. */
-static int vision_write_block(reality_client_t *client, const uint8_t *content, size_t content_len, int last,
+ * have to be sent, which is what hides the VLESS request header. `command` is
+ * one of VISION_COMMAND_*. */
+static int vision_write_block(reality_client_t *client, const uint8_t *content, size_t content_len, uint8_t command,
                               char *error, size_t error_size)
 {
     size_t padding_len;
@@ -633,7 +838,7 @@ static int vision_write_block(reality_client_t *client, const uint8_t *content, 
         offset = 16;
         client->vision_uuid_sent = 1;
     }
-    block[offset++] = (uint8_t)(last ? VISION_COMMAND_END : VISION_COMMAND_CONTINUE);
+    block[offset++] = command;
     block[offset++] = (uint8_t)((content_len >> 8) & 0xff);
     block[offset++] = (uint8_t)(content_len & 0xff);
     block[offset++] = (uint8_t)((padding_len >> 8) & 0xff);
@@ -707,6 +912,7 @@ int reality_client_begin_vision(reality_client_t *client, char *error, size_t er
         set_error(error, error_size, "bad VLESS user id for vision");
         return -1;
     }
+    pthread_mutex_lock(&client->lock);
     client->vision = 1;
     client->vision_uuid_sent = 0;
     /* the first block is the only one that carries the user id */
@@ -716,10 +922,28 @@ int reality_client_begin_vision(reality_client_t *client, char *error, size_t er
     client->remaining_padding = -1;
     client->current_command = 0;
     client->vision_in_len = 0;
-    /* The empty block with long padding is what hides the VLESS header that was
-     * just written; the server waits for it before treating the stream as data. */
-    return vision_write_block(client, NULL, 0, 0, error, error_size);
+    client->direct_write = 0;
+    client->direct_read = 0;
+    client->suppress_outer_close = 0;
+    client->enable_xtls = 0;
+    client->padding_done = 0;
+    client->packets_to_filter = 8;
+    client->is_tls = 0;
+    client->is_tls12_or_above = 0;
+    client->tls_cipher = 0;
+    client->remaining_server_hello = -1;
+    /* Nothing is written here on purpose. Xray's VisionWriter turns the very first
+     * WriteMultiBuffer into the padded block that carries both the user id and the
+     * payload, and for a VLESS client that first payload *is* the request header.
+     * Emitting an empty block first put the header into the second block, which the
+     * server answered by dropping the connection right after the handshake. Leaving
+     * the block to the first real write reproduces Xray's framing. */
+    pthread_mutex_unlock(&client->lock);
+    return 0;
 }
+
+static int reality_client_write_locked(reality_client_t *client, const uint8_t *data, size_t length, char *error,
+                                       size_t error_size);
 
 int reality_client_write(reality_client_t *client, const uint8_t *data, size_t length, char *error, size_t error_size)
 {
@@ -727,19 +951,72 @@ int reality_client_write(reality_client_t *client, const uint8_t *data, size_t l
         set_error(error, error_size, "not connected");
         return -1;
     }
-    if (client->vision) {
+    pthread_mutex_lock(&client->lock);
+    int written_result = reality_client_write_locked(client, data, length, error, error_size);
+    pthread_mutex_unlock(&client->lock);
+    return written_result;
+}
+
+static int reality_client_write_locked(reality_client_t *client, const uint8_t *data, size_t length, char *error,
+                                       size_t error_size)
+{
+    if (client->tls == NULL || !client->handshake_done) {
+        set_error(error, error_size, "not connected");
+        return -1;
+    }
+    if (client->direct_write) {
+        /* We already told the peer that direct copy started, so the outer TLS
+         * layer is gone and the inner TLS stream goes out exactly as it came in. */
+        if (send_all(client->fd, data, length) != 0) {
+            set_error(error, error_size, "send failed");
+            return -1;
+        }
+        return (int)length;
+    }
+    if (client->vision && !client->padding_done) {
         /* Frame the payload the way Xray's VisionWriter does, one block per write
-         * (splitting when a write exceeds the 16-bit content length). */
+         * (splitting when a write exceeds the 16-bit content length).
+         *
+         * CommandPaddingDirect is only announced once the peer has committed to
+         * TLS 1.3 with a suite that supports direct copy (client->enable_xtls,
+         * set by vision_filter_tls from the inner ServerHello) *and* the bytes we
+         * are about to send form whole TLS records. Announcing it earlier — or on
+         * a partial record — makes the server switch its reader to raw copy while
+         * we are still mid-handshake, and every following record then fails to
+         * authenticate (the browser reports ERR_SSL_BAD_RECORD_MAC_ALERT). */
+        /* Xray's VisionWriter ends the padded phase with CommandPaddingEnd as
+         * soon as (a) the inner ServerHello proved TLS 1.3 (enable_xtls) and
+         * (b) the bytes at hand form whole TLS records. It does *not* keep
+         * padding for the life of the connection: once the peer has seen End it
+         * drops its unpadding state machine and reads plain records, so a
+         * client that keeps sending padded blocks afterwards is framing data
+         * the server no longer unframes. That mismatch shows up as
+         * ERR_SSL_BAD_RECORD_MAC_ALERT under sustained traffic (video), while
+         * small pages survive because they never reach the point of divergence.
+         *
+         * CommandPaddingDirect is deliberately not used: announcing it makes the
+         * peer switch to raw copy while our writes still go through the outer
+         * TLS layer, which collapses the inner handshake about a second later
+         * (ERR_SSL_VERSION_OR_CIPHER_MISMATCH). End stops the padding without
+         * touching the outer layer, which is what we can honour. */
+        int announce_end = client->enable_xtls && vision_is_complete_record(data, length);
         size_t written = 0;
         do {
             size_t chunk = length - written;
             /* content + padding must fit the 16-bit lengths and the block size */
             if (chunk > VISION_MAX_BLOCK)
                 chunk = VISION_MAX_BLOCK;
-            if (vision_write_block(client, data + written, chunk, 0, error, error_size) != 0)
+            uint8_t command = VISION_COMMAND_CONTINUE;
+            if (announce_end && written + chunk >= length)
+                command = VISION_COMMAND_END;
+            if (vision_write_block(client, data + written, chunk, command, error, error_size) != 0)
                 return -1;
             written += chunk;
         } while (written < length);
+        if (announce_end) {
+            client->padding_done = 1;
+            rc_log("vision padding end c=%p after=%zu", (void *)client, length);
+        }
         return (int)length;
     }
     ptls_buffer_t sendbuf;
@@ -769,6 +1046,36 @@ static int pending_append(reality_client_t *client, const uint8_t *data, size_t 
     memcpy(client->pending + client->pending_len, data, length);
     client->pending_len += length;
     return 0;
+}
+
+/* Hand raw bytes to the pending buffer once direct copy has started.
+ *
+ * The socket carries the inner TLS stream verbatim, so almost everything here
+ * belongs to the browser. The one exception is an outer TLS alert: after the
+ * peer switches us to raw copy its own TLS stack can still emit a plaintext
+ * close_notify, and those 31 bytes ("15 03 03 00 1a" plus 26 bytes of body) are
+ * not part of the inner stream. Passing them on makes the browser read a
+ * cleartext record in the middle of an encrypted one and abort the connection.
+ * Xray avoids this by suppressing the alert at the source (SuppressOuterCloseNotify);
+ * we cannot, because the alert is produced by the peer's stack, so it is dropped
+ * here instead. Only a record at the front of the buffer is considered: an inner
+ * TLS stream cannot start a record with the alert content type, so this cannot
+ * eat payload. */
+static int direct_deliver(reality_client_t *client, const uint8_t *data, size_t length, char *error,
+                          size_t error_size)
+{
+    size_t off = 0;
+    while (length - off >= 5 && data[off] == 0x15 && data[off + 1] == 0x03) {
+        size_t record = ((size_t)data[off + 3] << 8) | (size_t)data[off + 4];
+        if (record + 5 > length - off)
+            break; /* truncated: leave it for the next read */
+        rc_log("direct: dropped outer alert c=%p level=%u description=%u (%zu bytes)", (void *)client,
+               (unsigned)data[off + 5], record > 1 ? (unsigned)data[off + 6] : 0, record + 5);
+        off += record + 5;
+    }
+    if (off >= length)
+        return 0;
+    return pending_append(client, data + off, length - off, error, error_size);
 }
 
 /* Run Xray's XtlsUnpadding state machine over whatever plaintext has accumulated
@@ -817,6 +1124,11 @@ static int vision_drain(reality_client_t *client, char *error, size_t error_size
             size_t take = (size_t)client->remaining_content;
             if (take > client->vision_in_len - pos)
                 take = client->vision_in_len - pos;
+            /* This is the inner TLS stream, i.e. exactly what Xray hands to
+             * XtlsFilterTls: the padding and the five byte block header are gone.
+             * Running the filter on the padded plaintext instead never sees a TLS
+             * record header, so EnableXtls would stay off forever. */
+            vision_filter_tls(client, client->vision_in + pos, take);
             if (pending_append(client, client->vision_in + pos, take, error, error_size) != 0)
                 return -1;
             pos += take;
@@ -832,7 +1144,10 @@ static int vision_drain(reality_client_t *client, char *error, size_t error_size
             if (client->current_command == VISION_COMMAND_CONTINUE) {
                 client->remaining_command = 5;
             } else {
-                /* End (or Direct): the rest of the stream is raw bytes again */
+                /* End (or Direct): the padded framing is over and the rest of
+                 * what we already hold is payload. Direct additionally ends the
+                 * outer TLS layer, so remember it for the socket read path. */
+                int was_direct = client->current_command == VISION_COMMAND_DIRECT;
                 client->remaining_command = -1;
                 client->remaining_content = -1;
                 client->remaining_padding = -1;
@@ -843,6 +1158,18 @@ static int vision_drain(reality_client_t *client, char *error, size_t error_size
                         return -1;
                     pos = client->vision_in_len;
                 }
+                if (was_direct) {
+                    client->direct_read = 1;
+                    /* Xray calls SuppressOuterCloseNotify here for the same
+                     * reason: once the peer is in raw copy mode, any outer TLS
+                     * alert we emit would be read by it as part of the inner TLS
+                     * stream and rejected with BAD_RECORD_MAC. Nothing in this
+                     * file sends outer alerts after the handshake, so the flag
+                     * guards the invariant rather than changing behaviour. */
+                    client->suppress_outer_close = 1;
+                }
+                rc_log("vision %s c=%p at=%zu left=%zu pending=%zu", was_direct ? "direct" : "end", (void *)client,
+                       pos, client->vision_in_len - pos, client->pending_len);
             }
         }
     }
@@ -867,6 +1194,56 @@ static int vision_feed(reality_client_t *client, const uint8_t *data, size_t len
     return vision_drain(client, error, error_size);
 }
 
+static int vless_response_header_size(const uint8_t *data, size_t length);
+
+/* Hand one batch of freshly decrypted plaintext to the unpadder, stripping the
+ * VLESS reply header first. Called once per record rather than once per recv so
+ * that a CommandPaddingDirect inside a record takes effect before the bytes that
+ * follow it on the same recv are decoded: past that command the socket carries
+ * the inner TLS stream raw, and handing those bytes to picotls makes it read a
+ * record header out of the middle of that stream and fail every MAC check. */
+static int process_plaintext(reality_client_t *client, const uint8_t *payload, size_t payload_len, char *error,
+                             size_t error_size)
+{
+    if (!client->response_header_done) {
+        /* Only the header itself is worth buffering: a record can carry a full
+         * 16 KiB of payload, and copying that into header_buf would overflow it.
+         * Two bytes tell us the total length. */
+        size_t want = sizeof(client->header_buf);
+        while (payload_len > 0 && client->header_len < want) {
+            size_t need = client->header_len < 2 ? 2 - client->header_len : 0;
+            if (need == 0) {
+                size_t total = 2 + (size_t)client->header_buf[1];
+                if (client->header_len >= total)
+                    break;
+                need = total - client->header_len;
+            }
+            size_t take = payload_len < need ? payload_len : need;
+            memcpy(client->header_buf + client->header_len, payload, take);
+            client->header_len += take;
+            payload += take;
+            payload_len -= take;
+        }
+        int header = vless_response_header_size(client->header_buf, client->header_len);
+        if (header < 0)
+            return 0; /* need more bytes to know the header length */
+        client->response_header_done = 1;
+        if (header == 0) {
+            /* Not a VLESS reply after all: the bytes we buffered are payload, so
+             * hand them back instead of dropping them. */
+            if (vision_feed(client, client->header_buf, client->header_len, error, error_size) != 0)
+                return -1;
+        }
+        /* Otherwise header_buf holds exactly the header (the loop above stopped
+         * at its total length), so the rest of payload is data. */
+    }
+    if (payload_len > 0) {
+        if (vision_feed(client, payload, payload_len, error, error_size) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 /* Strip the VLESS response header (version, addon length, addons) from the front
  * of the decrypted stream. Returns how many bytes to skip, or -1 if more data is
  * needed to know the header length. */
@@ -882,6 +1259,9 @@ static int vless_response_header_size(const uint8_t *data, size_t length)
     return (int)header;
 }
 
+static int reality_client_read_locked(reality_client_t *client, uint8_t *buffer, size_t capacity, int timeout_ms,
+                                      char *error, size_t error_size);
+
 int reality_client_read(reality_client_t *client, uint8_t *buffer, size_t capacity, int timeout_ms, char *error,
                         size_t error_size)
 {
@@ -889,6 +1269,19 @@ int reality_client_read(reality_client_t *client, uint8_t *buffer, size_t capaci
         set_error(error, error_size, "not connected");
         return -1;
     }
+    pthread_mutex_lock(&client->lock);
+    client->readers++;
+    if (client->readers > 1)
+        rc_log("concurrent readers on c=%p: %d", (void *)client, client->readers);
+    int result = reality_client_read_locked(client, buffer, capacity, timeout_ms, error, error_size);
+    client->readers--;
+    pthread_mutex_unlock(&client->lock);
+    return result;
+}
+
+static int reality_client_read_locked(reality_client_t *client, uint8_t *buffer, size_t capacity, int timeout_ms,
+                                      char *error, size_t error_size)
+{
     if (capacity == 0)
         return 0;
 
@@ -901,9 +1294,15 @@ int reality_client_read(reality_client_t *client, uint8_t *buffer, size_t capaci
         return (int)take;
     }
 
-    struct timeval tv = {.tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000};
-    setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    /* A read may wait for minutes while the peer is idle, but a write has to get
+     * through in the meantime. The socket wait therefore happens outside the lock:
+     * the recv timeout is capped so the lock is only ever held for the decode. */
     uint64_t deadline = now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1);
+    int wait_ms = timeout_ms > 200 ? 200 : timeout_ms;
+    if (wait_ms <= 0)
+        wait_ms = 1;
+    struct timeval tv = {.tv_sec = wait_ms / 1000, .tv_usec = (wait_ms % 1000) * 1000};
+    setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     /* Vision pads every block, so one TLS record can easily carry no payload at
      * all (the first block only hides the request header). Keep pulling records
@@ -912,59 +1311,151 @@ int reality_client_read(reality_client_t *client, uint8_t *buffer, size_t capaci
         ptls_buffer_t recvbuf;
         ptls_buffer_init(&recvbuf, "", 0);
         uint8_t in[16384];
-        ssize_t n = recv(client->fd, in, sizeof(in), 0);
+        ssize_t n;
+        int recv_errno;
+        if (client->prefetch_len > 0) {
+            /* The tail of the handshake segment has to be fed to ptls_receive
+             * before touching the socket, otherwise its record sequence number
+             * would not match what the peer used. */
+            n = (ssize_t)client->prefetch_len;
+            memcpy(in, client->prefetch, client->prefetch_len);
+            client->prefetch_len = 0;
+            recv_errno = 0;
+        } else {
+            pthread_mutex_unlock(&client->lock);
+            n = recv(client->fd, in, sizeof(in), 0);
+            recv_errno = errno;
+            pthread_mutex_lock(&client->lock);
+        }
         if (n < 0) {
-            set_error(error, error_size, "recv failed (%zd)", n);
             ptls_buffer_dispose(&recvbuf);
+            /* A signal (the runtime installs plenty) interrupts recv with EINTR.
+             * That says nothing about the tunnel, so just go round again. */
+            if (recv_errno == EINTR)
+                continue;
+            /* SO_RCVTIMEO expiry is not a fatal condition: the caller polls and
+             * treats 0 as "nothing yet". Reporting it as an error tears down a
+             * perfectly healthy tunnel whenever the peer is briefly silent. */
+            if (recv_errno == EAGAIN || recv_errno == EWOULDBLOCK) {
+                if (now_ms() >= deadline)
+                    return 0;
+                continue;
+            }
+            /* EBADF means close() won the race against this read: the handle is
+             * already gone, so report a clean end of stream instead of an error. */
+            if (recv_errno == EBADF) {
+                client->eof = 1;
+                return 0;
+            }
+            set_error(error, error_size, "recv failed (%zd) errno %d", n, recv_errno);
             return -1;
         }
         if (n == 0) {
             ptls_buffer_dispose(&recvbuf);
+            client->eof = 1;
             return 0; /* clean EOF */
+        }
+        if (client->direct_read) {
+            /* Past CommandPaddingDirect the socket carries the inner TLS stream
+             * as plain bytes; there is no record layer left to decode. Hand them
+             * over as they are, otherwise picotls would read a TLS record header
+             * out of the middle of that stream and fail every MAC check.
+             * Outer alerts are the exception, see direct_deliver(). */
+            if (direct_deliver(client, in, (size_t)n, error, error_size) != 0) {
+                ptls_buffer_dispose(&recvbuf);
+                return -1;
+            }
+            ptls_buffer_dispose(&recvbuf);
+            break;
         }
         size_t off = 0;
         int closed = 0;
+        int failed = 0;
         while (off < (size_t)n) {
             size_t avail = (size_t)n - off;
+            size_t rec_off = off;
             int ret = ptls_receive(client->tls, &recvbuf, in + off, &avail);
+            rc_log("recv c=%p n=%zd off=%zu used=%zu ret=%d recvbuf=%zu prefetch=%zu readers=%d resyncs=%u last=%llu hit=%d epoch=%d setups=%u ku=%u hdr=[%02x %02x %02x %02x %02x]",
+                   (void *)client, n, off, avail, ret, recvbuf.off, client->prefetch_len, client->readers, ptls_debug_resyncs,
+                   (unsigned long long)ptls_debug_last_seq, ptls_debug_resync_hit, ptls_debug_dec_epoch, ptls_debug_key_setups,
+                   ptls_debug_keyupdates,
+                   in[off], off + 1 < (size_t)n ? in[off + 1] : 0, off + 2 < (size_t)n ? in[off + 2] : 0,
+                   off + 3 < (size_t)n ? in[off + 3] : 0, off + 4 < (size_t)n ? in[off + 4] : 0);
             off += avail;
             if (ret != 0 && ret != PTLS_ERROR_IN_PROGRESS) {
                 if (ret != (PTLS_ERROR_CLASS_PEER_ALERT + PTLS_ALERT_CLOSE_NOTIFY)) {
+                    if (ret == PTLS_ALERT_BAD_RECORD_MAC) {
+                        /* Dump the record the decoder refused plus the tail of what
+                         * it just accepted: a genuine record that fails to decrypt
+                         * means the sequence number or the key moved, and the bytes
+                         * are the only way to tell which. */
+                        char hex[256];
+                        size_t used = avail, i;
+                        int pos = 0;
+                        for (i = 0; i < used && i < 40 && pos < (int)sizeof(hex) - 4; ++i)
+                            pos += snprintf(hex + pos, sizeof(hex) - pos, "%02x", in[rec_off + i]);
+                        hex[pos] = '\0';
+                        size_t tailpos = 0;
+                        char tail[96];
+                        size_t base = recvbuf.off > 16 ? recvbuf.off - 16 : 0;
+                        for (i = base; i < recvbuf.off && tailpos < sizeof(tail) - 4; ++i)
+                            tailpos += snprintf(tail + tailpos, sizeof(tail) - tailpos, "%02x", recvbuf.base[i]);
+                        tail[tailpos] = '\0';
+                        rc_log("alert20 c=%p off=%zu used=%zu reclen=%zu rec=%s plain_tail=%s", (void *)client, rec_off,
+                               used, used >= 5 ? (((size_t)in[rec_off + 3] << 8) | in[rec_off + 4]) : 0, hex, tail);
+                        rc_log("alert20 seq=%llu probes[-8..8]=%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d",
+                               (unsigned long long)ptls_debug_seq_value, ptls_debug_seq_probe[0], ptls_debug_seq_probe[1],
+                               ptls_debug_seq_probe[2], ptls_debug_seq_probe[3], ptls_debug_seq_probe[4],
+                               ptls_debug_seq_probe[5], ptls_debug_seq_probe[6], ptls_debug_seq_probe[7],
+                               ptls_debug_seq_probe[8], ptls_debug_seq_probe[9], ptls_debug_seq_probe[10],
+                               ptls_debug_seq_probe[11], ptls_debug_seq_probe[12], ptls_debug_seq_probe[13],
+                               ptls_debug_seq_probe[14], ptls_debug_seq_probe[15], ptls_debug_seq_probe[16]);
+                    }
                     set_error(error, error_size, "ptls_receive failed: %d", ret);
                     ptls_buffer_dispose(&recvbuf);
                     return -1;
                 }
                 /* close_notify is a normal end of stream once the data is in */
                 closed = 1;
+                client->eof = 1;
                 break;
+            }
+            /* Unpad each record as soon as it is decrypted rather than once per
+             * recv: a CommandPaddingDirect can arrive inside a record, and the
+             * bytes after it on the same recv are no longer TLS records at all.
+             * Deferring the unpadding to the end of the loop would feed them to
+             * picotls and fail every MAC check after the switch. */
+            if (recvbuf.off > 0) {
+                if (process_plaintext(client, recvbuf.base, recvbuf.off, error, error_size) != 0)
+                    failed = 1;
+                ptls_buffer_dispose(&recvbuf);
+                ptls_buffer_init(&recvbuf, "", 0);
+                if (failed)
+                    break;
+                if (client->direct_read)
+                    break; /* the rest of `in` is raw; it goes to prefetch */
             }
             if (avail == 0)
                 break;
         }
-        int failed = 0;
-        if (recvbuf.off > 0) {
-            /* The VLESS reply header sits outside the Vision framing (the first
-             * padded block is what hides it), so strip it before unpadding. */
-            size_t consumed = 0;
-            if (!client->response_header_done) {
-                int header = vless_response_header_size(recvbuf.base, recvbuf.off);
-                if (header < 0) {
-                    if (recvbuf.off > sizeof(client->pending)) {
-                        set_error(error, error_size, "vless header too large");
-                        ptls_buffer_dispose(&recvbuf);
-                        return -1;
-                    }
-                    memcpy(client->pending, recvbuf.base, recvbuf.off);
-                    client->pending_len = recvbuf.off;
-                    ptls_buffer_dispose(&recvbuf);
-                    continue; /* need more bytes to know the header length */
-                }
-                consumed = (size_t)header;
-                client->response_header_done = 1;
+        /* One recv() can carry more than the decoder was willing to swallow: it
+         * stops as soon as a record produced plaintext, and a record that is only
+         * half here stays buffered inside picotls. Whatever is left in `in` has
+         * already been taken off the socket, so it has to be carried over to the
+         * next call. Dropping it desynchronises the read record sequence number
+         * and every later record then fails to decrypt (alert 20). */
+        if (off < (size_t)n) {
+            size_t tail = (size_t)n - off;
+            if (client->prefetch_len + tail > sizeof(client->prefetch)) {
+                set_error(error, error_size, "prefetch overflow (%zu + %zu)", client->prefetch_len, tail);
+                ptls_buffer_dispose(&recvbuf);
+                return -1;
             }
-            if (vision_feed(client, recvbuf.base + consumed, recvbuf.off - consumed, error, error_size) != 0)
-                failed = 1;
+            memcpy(client->prefetch + client->prefetch_len, in + off, tail);
+            client->prefetch_len += tail;
         }
+        /* Records are unpadded as they are decrypted, so nothing should be left
+         * here; dispose whatever picotls may still hold and loop for more. */
         ptls_buffer_dispose(&recvbuf);
         if (failed)
             return -1;
@@ -986,6 +1477,19 @@ int reality_client_fd(reality_client_t *client)
     return client->fd;
 }
 
+/* Whether the peer already closed the stream. A read that returns 0 because the
+ * SO_RCVTIMEO expired looks exactly like an end of stream to the caller, and the
+ * difference decides whether the relay keeps the flow or tears it down. */
+int reality_client_eof(reality_client_t *client)
+{
+    if (client == NULL)
+        return 1;
+    pthread_mutex_lock(&client->lock);
+    int eof = client->eof;
+    pthread_mutex_unlock(&client->lock);
+    return eof;
+}
+
 void reality_client_free(reality_client_t *client)
 {
     if (client == NULL)
@@ -1002,5 +1506,6 @@ void reality_client_free(reality_client_t *client)
     free((void *)client->config.short_id);
     free((void *)client->config.flow);
     free((void *)client->config.uuid);
+    pthread_mutex_destroy(&client->lock);
     free(client);
 }

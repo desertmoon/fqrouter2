@@ -22,36 +22,87 @@ const SCHEME_TYPE: Record<string, ProxyType> = {
   'vless': 'VLESS',
   'hysteria2': 'Hysteria2',
   'hy2': 'Hysteria2',
-  'ss': 'Shadowsocks'
+  'ss': 'Shadowsocks',
+  'vmess': 'VMess'
 };
 
 /**
  * Account notices ("traffic left: 98 GB") are published as fake nodes pointing at
  * a dead address. They must be dropped, otherwise the list shows a node that can
  * never connect.
+ *
+ * Keywords that mark a notice wherever they appear. These phrases are specific
+ * enough that a real node name never contains them.
  */
-const INFO_KEYWORDS: string[] = [
+const INFO_KEYWORDS_ANY: string[] = [
   '剩余流量', '距离下次', '套餐到期', '到期时间', '过期时间', '流量重置', '重置剩余',
-  '官网', '客服', '购买', '续费', '订阅地址', '流量', '到期'
+  '订阅地址'
 ];
 
-const INFO_KEYWORDS_EN: string[] = [
-  'traffic', 'expire', 'expires', 'expiry', 'reset', 'website', 'support',
-  'purchase', 'renew', 'subscription'
-];
+/**
+ * Keywords that only mark a notice when the label *starts* with them.
+ *
+ * Providers routinely append advertising to a working node ("HK香港-1-国内官网：
+ * ktm01.com"), so matching these anywhere would delete usable nodes. Notices, on
+ * the other hand, always open with the keyword.
+ */
+const INFO_KEYWORDS_PREFIX: string[] = ['官网', '客服', '购买', '续费', '流量', '到期'];
+
+const INFO_KEYWORDS_EN_ANY: string[] = ['traffic left', 'expire', 'expires', 'expiry', 'subscription'];
+
+const INFO_KEYWORDS_EN_PREFIX: string[] = ['traffic', 'reset', 'website', 'support', 'purchase', 'renew'];
+
+/**
+ * Drop the leading decoration a provider puts in front of every label: flags,
+ * emoji and separators. "🇭🇰 HK香港-1" starts with "HK香港-1" for our purposes.
+ *
+ * Emoji are surrogate pairs, and a lone surrogate is not a letter, so both
+ * halves are skipped. The stop condition is "the first character that could
+ * begin a word": an ASCII letter or digit, or any CJK / full-width character.
+ */
+function noticePrefix(name: string): string {
+  let start = 0;
+  while (start < name.length) {
+    const code = name.charCodeAt(start);
+    const isDigit = code >= 48 && code <= 57;
+    const isUpper = code >= 65 && code <= 90;
+    const isLower = code >= 97 && code <= 122;
+    const isCjk = code >= 0x2E80 && code <= 0x9FFF;
+    const isFullWidth = code >= 0xFF01 && code <= 0xFF5E;
+    if (isDigit || isUpper || isLower || isCjk || isFullWidth) {
+      break;
+    }
+    start++;
+  }
+  return name.substring(start).toLowerCase();
+}
 
 export function looksLikeInfo(name: string): boolean {
   if (!name) {
     return false;
   }
   const lower = name.toLowerCase();
-  for (const keyword of INFO_KEYWORDS) {
+  for (const keyword of INFO_KEYWORDS_ANY) {
     if (name.includes(keyword)) {
       return true;
     }
   }
-  for (const keyword of INFO_KEYWORDS_EN) {
+  for (const keyword of INFO_KEYWORDS_EN_ANY) {
     if (lower.includes(keyword)) {
+      return true;
+    }
+  }
+  // Prefix-only keywords, matched after the flag/emoji decoration is removed so
+  // that "🇭🇰 官网公告" still reads as a notice while "HK香港-1-国内官网：ktm01.com"
+  // does not.
+  const prefix = noticePrefix(name);
+  for (const keyword of INFO_KEYWORDS_PREFIX) {
+    if (prefix.startsWith(keyword)) {
+      return true;
+    }
+  }
+  for (const keyword of INFO_KEYWORDS_EN_PREFIX) {
+    if (prefix.startsWith(keyword)) {
       return true;
     }
   }
@@ -141,7 +192,11 @@ function identity(node: ProxyNode): string {
     node.type, node.host, String(node.port),
     node.uuid ?? '', node.password ?? '', node.network ?? '',
     node.security ?? '', node.publicKey ?? '', node.shortId ?? '',
-    node.wsPath ?? '', node.grpcService ?? '', node.obfs ?? ''
+    node.wsPath ?? '', node.grpcService ?? '', node.obfs ?? '',
+    // SNI is part of the endpoint, not decoration: providers hand out one host
+    // and port with several SNIs and route on it, so two entries that differ
+    // only here are two different nodes (ktm's KR韩国-1/-2 are exactly that).
+    node.sni ?? ''
   ];
   return parts.join('\u0001');
 }
@@ -443,6 +498,9 @@ export function parseShareLink(link: string, problems: string[]): ProxyNode | un
   if (proxyType === 'Hysteria2') {
     return shareHysteria2(body, problems);
   }
+  if (proxyType === 'VMess') {
+    return shareVmess(body, problems);
+  }
   return shareShadowsocks(body, problems);
 }
 
@@ -560,6 +618,72 @@ function shareShadowsocks(body: string, problems: string[]): ProxyNode | undefin
   }
   const colon = userinfo.indexOf(':');
   node.password = colon >= 0 ? userinfo.substring(colon + 1) : userinfo;
+  return node;
+}
+
+/**
+ * vmess:// carries a base64 encoded JSON blob rather than a URI:
+ *   { v, ps, add, port, id, aid, scy, net, type, host, path, tls, sni, fp, alpn }
+ * "v" is the format version ("2" everywhere in practice), `ps` is the label,
+ * `add`/`port` the server, `id` the UUID and `aid` the legacy alterId which AEAD
+ * no longer uses.
+ */
+interface VmessJson {
+  v?: string;
+  ps?: string;
+  add?: string;
+  port?: string;
+  id?: string;
+  aid?: string;
+  scy?: string;
+  net?: string;
+  type?: string;
+  host?: string;
+  path?: string;
+  tls?: string;
+  sni?: string;
+  fp?: string;
+  alpn?: string;
+}
+
+function shareVmess(body: string, problems: string[]): ProxyNode | undefined {
+  const text = tryBase64(body);
+  if (text === undefined) {
+    problems.push('vmess: payload is not base64');
+    return undefined;
+  }
+  let json: VmessJson;
+  try {
+    json = JSON.parse(text) as VmessJson;
+  } catch (e) {
+    problems.push('vmess: payload is not JSON');
+    return undefined;
+  }
+  const host = json.add !== undefined ? json.add : '';
+  const port = json.port !== undefined ? Number.parseInt(json.port, 10) : 0;
+  const uuid = json.id !== undefined ? json.id : '';
+  if (host.length === 0 || !Number.isFinite(port) || port <= 0 || uuid.length === 0) {
+    problems.push(`vmess: incomplete entry for ${json.ps !== undefined ? json.ps : '?'}`);
+    return undefined;
+  }
+  const node: ProxyNode = {
+    id: '',
+    name: json.ps !== undefined ? json.ps : `${host}:${port}`,
+    type: 'VMess',
+    host: host,
+    port: port
+  };
+  node.uuid = uuid;
+  // "tls" is either empty or "tls"; REALITY is a VLESS-only concept here.
+  node.security = (json.tls !== undefined && json.tls.length > 0) ? 'tls' : 'none';
+  node.network = (json.net !== undefined && json.net.length > 0) ? json.net : 'tcp';
+  node.sni = json.sni !== undefined ? json.sni : '';
+  node.alpn = json.alpn !== undefined ? json.alpn : '';
+  node.fingerprint = json.fp !== undefined ? json.fp : '';
+  node.wsPath = json.path !== undefined ? json.path : '';
+  // The WebSocket Host header doubles as a CDN fronting trick; when it is absent
+  // the server name is the sensible default.
+  node.wsHost = json.host !== undefined ? json.host : '';
   return node;
 }
 

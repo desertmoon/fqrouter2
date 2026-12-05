@@ -7,6 +7,7 @@
  */
 
 export const PROTO_TCP = 6;
+export const PROTO_ICMP = 1;
 export const PROTO_UDP = 17;
 
 export const TCP_FIN = 0x01;
@@ -14,6 +15,9 @@ export const TCP_SYN = 0x02;
 export const TCP_RST = 0x04;
 export const TCP_PSH = 0x08;
 export const TCP_ACK = 0x10;
+
+/** ICMP type 3 code 3: the network is reachable but the port is not listening. */
+export const ICMP_PORT_UNREACHABLE = 3;
 
 /** A parsed IPv4 or IPv6 datagram. */
 export interface IpPacket {
@@ -203,6 +207,44 @@ export function parseUdp(packet: IpPacket): UdpDatagram | undefined {
     dataOffset: base + 8,
     dataLength
   };
+}
+
+/**
+ * Build an ICMP port-unreachable carrying the datagram that provoked it.
+ *
+ * The tunnel only proxies TCP, so a UDP flow that is not DNS cannot be carried.
+ * Silently dropping it makes the client wait for its own timeout, and a browser
+ * trying HTTP/3 spends seconds on QUIC before falling back to TCP. A proper
+ * unreachable tells it immediately, which is what a real network would do.
+ */
+export function buildIcmpPortUnreachable(
+  srcAddress: string, dstAddress: string,
+  offending: Uint8Array
+): Uint8Array {
+  const src = parseAddress(srcAddress);
+  const dst = parseAddress(dstAddress);
+  // ICMP header 8 bytes, then the IP header plus the first 8 payload bytes of the
+  // packet that caused the error, which is all a client needs to match it.
+  const quoted = Math.min(20 + 8, offending.length);
+  const total = 20 + 8 + quoted;
+  const packet = new Uint8Array(total);
+  packet[0] = 0x45;
+  writeU16(packet, 2, total);
+  writeU16(packet, 6, 0x4000);
+  packet[8] = 64;
+  packet[9] = PROTO_ICMP;
+  packet.set(src, 12);
+  packet.set(dst, 16);
+  writeU16(packet, 10, checksum(packet.slice(0, 20)));
+
+  const base = 20;
+  packet[base] = ICMP_PORT_UNREACHABLE;
+  packet[base + 1] = 3;
+  writeU16(packet, base + 2, 0);
+  writeU16(packet, base + 4, 0);
+  packet.set(offending.slice(0, quoted), base + 8);
+  writeU16(packet, base + 2, checksum(packet.slice(base, total)));
+  return packet;
 }
 
 function checksum(data: Uint8Array): number {

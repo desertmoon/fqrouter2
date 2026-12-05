@@ -62,6 +62,12 @@ int reality_client_read(reality_client_t *client, uint8_t *buffer, size_t capaci
  * routing the proxy's own traffic back into the TUN. */
 int reality_client_fd(reality_client_t *client);
 
+/* Whether the peer already closed the stream. A read returning 0 because its
+ * timeout expired is indistinguishable from a clean end of stream otherwise, and
+ * the relay has to keep polling in the first case but tear the flow down in the
+ * second. */
+int reality_client_eof(reality_client_t *client);
+
 void reality_client_free(reality_client_t *client);
 
 #ifdef __cplusplus
