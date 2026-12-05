@@ -937,17 +937,32 @@ export class TunRelay {
    *
    * The datagram reply is written back by the pump, so a lost datagram would
    * otherwise leave the browser waiting out its own retransmit timer with nothing
-   * to show. If no answer lands in time, ask the local resolver instead.
+   * to show. If no answer lands in time, make one more attempt over DoH and then
+   * hand the client SERVFAIL.
+   *
+   * It used to forward the query to the configured resolver instead, and that was
+   * actively harmful: the resolver here is a domestic one, and it answers the
+   * names this tunnel exists for with poisoned addresses - www.youtube.com comes
+   * back as 69.171.235.22, which is Facebook. The browser then opened TLS to
+   * Facebook, the node could not reach it, and the page never painted. A SERVFAIL
+   * costs the client one retransmit and keeps the poisoned address out of its
+   * cache; by then the tunnelled answer has usually landed in dnsCache and the
+   * retry is served from there.
    *
    * This waits only DNS_CLIENT_WAIT_MS, not the full query timeout: the tunnelled
    * lookup carries on in the background and still populates the cache when it
-   * lands, so the client gets an answer now and a correct one next time, instead
-   * of blocking every page load for the length of a resolver that never replies.
+   * lands, so the retry gets the correct answer instead of blocking every page
+   * load for the length of a resolver that never replies.
    */
   private armDnsFallback(key: ConnectionKey, query: Uint8Array, cacheKey: string): void {
     if (this.dnsFallbackTimers.has(cacheKey)) {
       return;
     }
+    // A new attempt is in flight for this question, so any "already answered" mark
+    // from a previous attempt is stale: the client retried with a fresh transaction
+    // ID and is waiting again. Clearing it here is what lets the retry be answered
+    // by the tunnel if the answer lands this time.
+    this.dnsLocalAnswered.delete(cacheKey);
     const timer = setTimeout(() => {
       this.dnsFallbackTimers.delete(cacheKey);
       const session = this.dnsPendingSessions.get(cacheKey);
@@ -956,13 +971,30 @@ export class TunRelay {
         this.hy2Sessions.delete(session);
       }
       this.dnsPendingQuestions.delete(dnsQuestionKey(query));
-      hilog.info(DOMAIN, TAG, 'tunnelled dns for %{public}s still pending, answering from the local resolver',
-        key.dstAddress);
       // Remember that this client has its answer, so a tunnelled reply that
       // arrives later corrects the cache instead of writing a second response
       // for the same transaction ID.
       this.dnsLocalAnswered.add(cacheKey);
-      this.forwardUdp(key, query, query);
+      this.resolveViaDoh(key, query, cacheKey).then((answer: Uint8Array | undefined) => {
+        if (answer !== undefined && answer.length > 0) {
+          hilog.info(DOMAIN, TAG, 'tunnelled dns for %{public}s was slow, doh answered it',
+            key.dstAddress);
+          // Leave the dnsLocalAnswered mark in place: the datagram reply may still
+          // be in flight, and writing it too would answer one transaction twice.
+          this.dnsCache.set(cacheKey, new DnsCacheEntry(answer, Date.now()));
+          this.writeUdp(key, dnsWithId(answer, query));
+          return;
+        }
+        hilog.warn(DOMAIN, TAG, 'tunnelled dns for %{public}s still pending, answering SERVFAIL',
+          key.dstAddress);
+        this.noteDnsTunnelFailure();
+        this.writeUdp(key, dnsServfail(query));
+      }).catch(() => {
+        hilog.warn(DOMAIN, TAG, 'tunnelled dns for %{public}s still pending, answering SERVFAIL',
+          key.dstAddress);
+        this.noteDnsTunnelFailure();
+        this.writeUdp(key, dnsServfail(query));
+      });
     }, DNS_CLIENT_WAIT_MS);
     this.dnsFallbackTimers.set(cacheKey, timer);
   }
@@ -1034,18 +1066,20 @@ export class TunRelay {
         }
         this.writeUdp(key, dnsWithId(answer, query));
       } else {
-        // Every resolver failed. Rather than leave the client waiting out its
-        // retransmit timer, fall back to the local resolver: a poisoned answer at
-        // least fails fast, and some domestic names only resolve there.
-        hilog.warn(DOMAIN, TAG, 'tunnelled dns failed for %{public}s, using the local resolver',
+        // Every tunnelled transport failed. Answer SERVFAIL rather than asking the
+        // configured resolver: that resolver poisons exactly the names this tunnel
+        // exists for, and the browser would cache the wrong address for minutes.
+        hilog.warn(DOMAIN, TAG, 'tunnelled dns failed for %{public}s, answering SERVFAIL',
           key.dstAddress);
         this.noteDnsTunnelFailure();
-        this.forwardUdp(key, query, query);
+        this.dnsLocalAnswered.delete(cacheKey);
+        this.writeUdp(key, dnsServfail(query));
       }
     }).catch(() => {
       this.clearDnsFallback(cacheKey);
       this.dnsLocalAnswered.delete(cacheKey);
-      this.forwardUdp(key, query, query);
+      this.noteDnsTunnelFailure();
+      this.writeUdp(key, dnsServfail(query));
     });
   }
 
@@ -1519,6 +1553,43 @@ function dnsWithId(answer: Uint8Array, query: Uint8Array): Uint8Array {
     copy[1] = query[1];
   }
   return copy;
+}
+
+/**
+ * A SERVFAIL reply carrying the client's own question and nothing else.
+ *
+ * Handing the client an error is the point. The alternative - answering from the
+ * configured resolver - produced poisoned addresses that the browser then cached
+ * and dialled for the lifetime of the record. A SERVFAIL costs one retransmit, by
+ * which time the tunnelled answer has usually landed in dnsCache, and it never
+ * teaches the client a wrong address.
+ *
+ * Truncating at the end of the question also drops any OPT record the client sent;
+ * that is legal for an error reply and keeps this from having to re-serialise one.
+ */
+function dnsServfail(query: Uint8Array): Uint8Array {
+  const questionEnd = dnsQuestionEnd(query);
+  if (questionEnd < 0 || query.length < 12) {
+    // Malformed beyond repair: echo the first 12 bytes so the client at least sees
+    // a message with its transaction ID and an error rcode.
+    const fallback = new Uint8Array(12);
+    fallback.set(query.subarray(0, Math.min(query.length, 12)));
+    fallback[2] = 0x80;
+    fallback[3] = 0x02;
+    return fallback;
+  }
+  const reply = query.slice(0, questionEnd);
+  // QR = 1, keep the client's opcode and RD bit, clear AA/TC.
+  reply[2] = (query[2] & 0x79) | 0x80;
+  // RA = 1 (we are a recursive resolver from the client's point of view), rcode = 2.
+  reply[3] = 0x82;
+  reply[6] = 0;
+  reply[7] = 0;
+  reply[8] = 0;
+  reply[9] = 0;
+  reply[10] = 0;
+  reply[11] = 0;
+  return reply;
 }
 
 /** Offset just past the question section, or -1 when the message is malformed. */
