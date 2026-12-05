@@ -73,7 +73,15 @@ export default class FqVpnExtension extends VpnExtensionAbility {
 
     try {
       this.vpnConnection = vpnExtension.createVpnConnection(this.context);
-      const vpnId = await this.vpnConnection.generateVpnId();
+      // generateVpnId() only exists for the multi-VPN feature (API 20+) and is
+      // missing from some runtimes even when the SDK level is new enough. It is
+      // optional: without a vpnId the system creates a single default VPN.
+      let vpnId: string | undefined = undefined;
+      try {
+        vpnId = await this.vpnConnection.generateVpnId();
+      } catch (idError) {
+        hilog.warn(DOMAIN, TAG, 'generateVpnId unavailable: %{public}s', JSON.stringify(idError));
+      }
       this.tunFd = await this.vpnConnection.create(this.buildConfig(vpnId));
       hilog.info(DOMAIN, TAG, 'tun fd is %{public}d', this.tunFd);
       AppStorage.setOrCreate('vpnFd', this.tunFd);
@@ -106,14 +114,17 @@ export default class FqVpnExtension extends VpnExtensionAbility {
   }
 
   /** Everything the system needs to route traffic into our TUN. */
-  private buildConfig(vpnId: string): vpnExtension.VpnConfig {
+  private buildConfig(vpnId: string | undefined): vpnExtension.VpnConfig {
     const destination: connection.LinkAddress = {
       address: { address: '0.0.0.0', family: 1 },
       prefixLength: 0
     };
     const gateway: connection.NetAddress = { address: '0.0.0.0', family: 1 };
     const defaultRoute: connection.RouteInfo = {
-      interface: 'vpn-tun',
+      // The tun interface name is assigned by netmanager when create() runs, so
+      // it cannot be known in advance. An empty interface name means "this VPN
+      // interface", which is how the system binds the route to multitun-vpnN.
+      interface: '',
       destination,
       gateway,
       hasGateway: false,
