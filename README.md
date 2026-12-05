@@ -57,12 +57,17 @@ entry/src/main/
 
 ## 构建
 
+```bash
+./native/build-all.sh          # macOS
+```
+
 ```powershell
-.\native\build-all.ps1
+.\native\build-all.ps1         # Windows
 ```
 
 产物：`entry/build/default/outputs/default/entry-default-unsigned.hap`（配好签名时是
-`entry-default-signed.hap`）。工具链位置见 `native/README.md`。
+`entry-default-signed.hap`）。两个脚本做的是同一件事：先编原生库，再调 hvigor 打包。
+`--clean`（PowerShell 是 `-CleanNative`）会把原生库整个重编。工具链位置见 `native/README.md`。
 
 ### 签名
 
@@ -127,12 +132,21 @@ REALITY 与 Hysteria2 的协议实现放在 `entry/src/main/cpp`，编译成
 
 ### 构建
 
-```powershell
-.\native\build-all.ps1
+```bash
+./native/build-all.sh          # macOS
 ```
 
-`build-native.ps1` 负责原生模块（把 `third_party` 拷到 `native/build/src` 打补丁后编译），
-`build-all.ps1` 再调 hvigor 打包。SDK 位置从 `OHOS_NDK` / `DEVECO_HOME` 读，默认值见脚本。
+```powershell
+.\native\build-all.ps1         # Windows
+```
+
+`build-native.sh` / `build-native.ps1` 负责原生模块（把 `third_party` 拷到 `native/build/src`
+打补丁后编译），`build-all.*` 再调 hvigor 打包。SDK 位置从 `OHOS_NDK` / `DEVECO_HOME` 读。
+
+macOS 上这些工具都在 DevEco Studio 的 app bundle 里，所以 `DEVECO_HOME` 默认是
+`/Applications/DevEco-Studio.app/Contents`，脚本从中取 `sdk`、`tools/node`、`tools/ohpm`、
+`tools/hvigor`。`JAVA_HOME` 未设时按顺序探测 Homebrew 的 `openjdk@17`（keg-only，默认不在
+PATH 上）和 bundle 自带的 `jbr`。
 
 注意 OHOS 的日志库是 `-lhilog_ndk.z`（没有 `-llog`）。
 
