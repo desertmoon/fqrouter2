@@ -66,7 +66,12 @@ export NODE_HOME="$DEVECO/tools/node"
 ### 签名
 
 `build-profile.json5` 里的 `signingConfigs` 需要 IDE 加密过的口令（32 位以上的十六进制密文），
-手写明文会被 `DecipherUtil` 当成密文解密并报错，所以命令行构建先产出未签名包，再手工签：
+手写明文会被 `DecipherUtil` 当成密文解密并报错。仓库里这个字段是空的 —— 自动签名会往里面写
+证书路径与口令，那属于本机配置，所以 `build-profile.local.json5` 已被 `.gitignore` 忽略：
+在 Studio 里配好自动签名后，把生成的内容另存为该文件，需要命令行签名时再拷回
+`build-profile.json5`（用完记得 `git checkout -- build-profile.json5`）。
+
+没有签名配置时，命令行构建产出未签名包，再手工签：
 
 ```bash
 LIB="$DEVECO/sdk/default/openharmony/toolchains/lib"
