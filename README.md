@@ -12,10 +12,11 @@ fd 传递机制，因此这里改成：
 - **TUN 由系统创建**：`vpnExtension.createVpnConnection(context).create(config)` 返回 TUN 的
   文件描述符（`@ohos.net.vpnExtension`），等价于 Android 的 `VpnService.Builder.establish()`。
 - **协议栈自己实现**：`proxy/` 目录里有 IPv4/IPv6 与 TCP/UDP 报文解析、TCP 状态机、
-  VLESS / HTTP CONNECT / SOCKS5 三种出站握手。
-- **REALITY 与 Hysteria2 走原生模块**：这两个协议都无法用 ArkTS 的网络 API 表达 —— REALITY
-  要在 ClientHello 编码完成后、参与 transcript hash 之前改写 session id，Hysteria2 需要
-  QUIC。它们在 `entry/src/main/cpp` 里用 C 实现，编译成 `libfqreality.so`，通过 NAPI
+  VLESS / VMess / HTTP CONNECT / SOCKS5 出站握手，以及 WebSocket 帧编解码。
+- **REALITY、Hysteria2、VMess、DoH 走原生模块**：这几个协议无法用 ArkTS 的网络 API 表达 ——
+  REALITY 要在 ClientHello 编码完成后、参与 transcript hash 之前改写 session id，Hysteria2
+  需要 QUIC，VMess 的 AEAD 头需要 MD5 与嵌套 HMAC KDF，隧道内 DoH 要在已建立的 TLS 连接上
+  手工泵字节。它们在 `entry/src/main/cpp` 里用 C 实现，编译成 `libfqreality.so`，通过 NAPI
   暴露给 ArkTS（见下文「原生模块」）。
 - **TUN 内 socket 必须 protect**：原生传输会先建 socket、调用
   `VpnConnection.protect(fd)`、再 connect。不这样做的话代理自己的流量会被 TUN 抓回来，
@@ -38,30 +39,30 @@ entry/src/main/
       SubscriptionService.ets 订阅下载、合并、刷新、删除
     proxy/
       Packet.ets              IP/TCP/UDP 报文解析与构造（含校验和）
-      Stream.ets              基于 @ohos.net.socket 的字节流 + TLS
-      Dialer.ets              VLESS / HTTP CONNECT / SOCKS5 出站
+      Stream.ets              基于 @ohos.net.socket 的字节流 + TLS + WebSocket 帧
+      Dialer.ets              VLESS / VMess / HTTP CONNECT / SOCKS5 出站
       RealityStream.ets       REALITY 隧道的 Stream 封装（调用原生模块）
-      TunRelay.ets            TUN 读写与 TCP 连接状态机
+      Hy2Stream.ets           Hysteria2 隧道（含 QUIC 连接池）
+      DohClient.ets           隧道内 DoH 的 ArkTS 侧泵
+      TunRelay.ets            TUN 读写与 TCP/UDP 连接状态机、DNS 分发
   cpp/
     reality_core.c/.h         REALITY 握手 + XTLS Vision 编解码（picotls）
+    hy2_client.c/.h           Hysteria2 客户端（quicly）
+    hy2_h3.c/.h               HTTP/3 认证与 QPACK（含生成的静态表）
+    vmess_client.c/.h         VMess AEAD 编解码
+    doh_client.c/.h           隧道内 DoH 的 TLS + HTTP/1.1 实现
     napi_reality.c            NAPI 封装，阻塞调用全部走 async work
   resources/                  字符串、颜色、图标、页面路由
 ```
 
 ## 构建
 
-DevEco Studio 26 自带工具链，命令行构建需要显式指定 SDK 路径：
-
-```bash
-export DEVECO=/Applications/DevEco-Studio.app/Contents
-export DEVECO_SDK_HOME="$DEVECO/sdk"
-export PATH="$DEVECO/tools/node/bin:$DEVECO/tools/ohpm/bin:$PATH"
-export NODE_HOME="$DEVECO/tools/node"
-
-"$DEVECO/tools/hvigor/bin/hvigorw" assembleHap --mode module -p product=default --no-daemon
+```powershell
+.\native\build-all.ps1
 ```
 
-产物：`entry/build/default/outputs/default/entry-default-unsigned.hap`。
+产物：`entry/build/default/outputs/default/entry-default-unsigned.hap`（配好签名时是
+`entry-default-signed.hap`）。工具链位置见 `native/README.md`。
 
 ### 签名
 
@@ -117,22 +118,21 @@ REALITY 与 Hysteria2 的协议实现放在 `entry/src/main/cpp`，编译成
 
 ### 依赖
 
-- **picotls**（打了 `ptls_set_client_hello_hook` 补丁，见 `reality_core.c` 顶部注释）
-- **picoquic**（Hysteria2 用，尚未接线）
-- 两者都用 `aarch64-unknown-linux-ohos-clang` 交叉编译成静态库，链接进 `.so`
+- **picotls**（打了 `ptls_set_client_hello_hook` 补丁）
+- **quicly**（Hysteria2 的 QUIC 栈，打了 `quicly_request_keepalive` 补丁）
+
+两者的源码都在 `native/third_party`，补丁在 `native/patches`，都用
+`clang.exe -target aarch64-linux-ohos` 交叉编译成静态库再链接进 `.so`。
+详见 `native/README.md`。
 
 ### 构建
 
-```bash
-NDK=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native
-CC=$NDK/llvm/bin/aarch64-unknown-linux-ohos-clang
-P=/tmp/qs/picotls
-FLAGS="--sysroot=$NDK/sysroot -target aarch64-linux-ohos -O2 -fPIC -D_GNU_SOURCE        -DPTLS_WITHOUT_OPENSSL -DPICOQUIC_WITHOUT_OPENSSL        -I$P/include -I$P/deps/cifra/src -I$P/deps/micro-ecc"
-
-$CC $FLAGS -c -o /tmp/reality_core.o entry/src/main/cpp/reality_core.c
-$CC $FLAGS -c -o /tmp/napi_reality.o entry/src/main/cpp/napi_reality.c
-$CC --sysroot=$NDK/sysroot -target aarch64-linux-ohos -shared -fPIC     -o entry/libs/arm64-v8a/libfqreality.so     /tmp/napi_reality.o /tmp/reality_core.o /tmp/qs/build/libpicotls.a     -lace_napi.z -lhilog_ndk.z -lm -Wl,-z,max-page-size=16384
+```powershell
+.\native\build-all.ps1
 ```
+
+`build-native.ps1` 负责原生模块（把 `third_party` 拷到 `native/build/src` 打补丁后编译），
+`build-all.ps1` 再调 hvigor 打包。SDK 位置从 `OHOS_NDK` / `DEVECO_HOME` 读，默认值见脚本。
 
 注意 OHOS 的日志库是 `-lhilog_ndk.z`（没有 `-llog`）。
 
@@ -148,9 +148,10 @@ $CC --sysroot=$NDK/sysroot -target aarch64-linux-ohos -shared -fPIC     -o entry
 | VLESS（tcp / tls / ws） | 已实现 |
 | VLESS + REALITY | 已实现（原生 picotls + HMAC-SHA512 证书校验） |
 | REALITY + `xtls-rprx-vision` | 已实现（请求头 addons + 双向 padding） |
-| Hysteria2 | 未实现（需要 QUIC） |
+| Hysteria2 | 已实现（quicly + 自写 HTTP/3 与 QPACK，含 UDP 转发） |
 | Shadowsocks（AEAD） | 未实现（`Socks5Dialer` 目前只做出站 SOCKS5，不是 SS 协议） |
 | HTTP CONNECT | 已实现 |
+| VMess（AEAD，ws） | 已实现（`vmess_client.c`，含 MD5 与嵌套 HMAC KDF） |
 | Clash YAML 订阅 | 已实现（含 `reality-opts`/`ws-opts`/`grpc-opts` 映射） |
 | 分享链接订阅 | 已实现（vless:// hysteria2:// ss://，ss 目前只解析不连接） |
 | 订阅刷新 / 删除 | 已实现（按 `subscriptionId` 精确替换） |

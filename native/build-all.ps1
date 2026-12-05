@@ -47,8 +47,24 @@ $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 
 Push-Location $Root
 try {
-    & "$Deveco\bin\hvigorw.bat" assembleHap --mode module -p product=default --no-daemon
-    if ($LASTEXITCODE -ne 0) { throw 'hvigor assembleHap failed' }
+    # hvigor prints warnings on stderr and still exits 0, while with
+    # $ErrorActionPreference='Stop' any stderr line becomes a terminating error.
+    # Judge the build by its own banner instead of by the exit code or the stream.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $log = & "$Deveco\bin\hvigorw.bat" assembleHap --mode module -p product=default --no-daemon 2>&1
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($log | Select-String -SimpleMatch 'BUILD FAILED') {
+        $log | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
+        throw 'hvigor assembleHap failed'
+    }
+    if (-not ($log | Select-String -SimpleMatch 'BUILD SUCCESSFUL')) {
+        $log | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
+        throw 'hvigor produced neither BUILD SUCCESSFUL nor BUILD FAILED'
+    }
 } finally {
     Pop-Location
 }
