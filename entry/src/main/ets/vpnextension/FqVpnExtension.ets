@@ -15,21 +15,37 @@ import { Store } from '../model/Store';
 import { ProxyNode } from '../model/Types';
 import { RelayListener } from '../proxy/TunRelay';
 import { loadCnRanges } from '../model/CnRanges';
+import { TRAFFIC_FILE, TrafficBook } from '../model/Traffic';
 
-/** Adapts relay callbacks to the store plus AppStorage, so the UI sees traffic. */
+/**
+ * Adapts relay callbacks to the store, so the UI sees traffic.
+ *
+ * Two views of the same bytes are published, through two channels because the
+ * extension runs in its own process: the running total goes out on AppStorage
+ * for the status card, and the per-node table goes into a file for the list's
+ * four traffic columns, since AppStorage does not cross a process boundary.
+ * The file write is throttled inside TrafficBook so a busy tunnel does not
+ * serialise JSON on every copied chunk.
+ */
 class VpnRelayListener implements RelayListener {
   private store: Store;
   private nodeId: string;
+  private book: TrafficBook = TrafficBook.getInstance();
+  /** Where the page reads the per-node table from; see TrafficBook.flushIfDue. */
+  private trafficPath: string;
   onTrafficCallback: (bytes: number) => void = () => {};
   onErrorCallback: (message: string) => void = () => {};
 
-  constructor(store: Store, nodeId: string) {
+  constructor(store: Store, nodeId: string, filesDir: string) {
     this.store = store;
     this.nodeId = nodeId;
+    this.trafficPath = `${filesDir}/${TRAFFIC_FILE}`;
   }
 
-  onTraffic(bytes: number): void {
+  onTraffic(bytes: number, upload: boolean): void {
     this.store.addTraffic(this.nodeId, bytes);
+    this.book.record(this.nodeId, bytes, upload);
+    this.book.flushIfDue(this.trafficPath);
     this.onTrafficCallback(bytes);
   }
 
@@ -99,6 +115,8 @@ export default class FqVpnExtension extends VpnExtensionAbility {
   private relay: TunRelay | undefined = undefined;
   private tunFd: number = -1;
   private trafficTotal: number = 0;
+  /** Drives the per-node speed decay while the tunnel is up. */
+  private trafficTimer: number = -1;
 
   onCreate(want: Want): void {
     hilog.info(DOMAIN, TAG, 'onCreate');
@@ -195,7 +213,17 @@ export default class FqVpnExtension extends VpnExtensionAbility {
       AppStorage.setOrCreate('vpnState', 'connected');
       AppStorage.setOrCreate('vpnNode', node.name.length > 0 ? node.name : `${node.type} ${node.host}:${node.port}`);
 
-      const listener = new VpnRelayListener(store, node.id);
+      const listener = new VpnRelayListener(store, node.id, this.context.filesDir);
+      // Start the per-node table from zero: it describes this tunnel, and the
+      // page reads it straight from the file.
+      const trafficPath = `${this.context.filesDir}/${TRAFFIC_FILE}`;
+      TrafficBook.getInstance().reset(trafficPath);
+      // Speeds are only recomputed when bytes arrive, so a finished transfer
+      // would keep showing its last rate. Tick once a second to let the average
+      // fall back to zero and to publish while nothing is moving.
+      this.trafficTimer = setInterval(() => {
+        TrafficBook.getInstance().tick(trafficPath);
+      }, 1000);
       listener.onTrafficCallback = (bytes: number) => {
         this.trafficTotal += bytes;
         AppStorage.setOrCreate('vpnTraffic', this.trafficTotal);
@@ -289,6 +317,10 @@ export default class FqVpnExtension extends VpnExtensionAbility {
   }
 
   private stopRelay(): void {
+    if (this.trafficTimer !== -1) {
+      clearInterval(this.trafficTimer);
+      this.trafficTimer = -1;
+    }
     if (this.relay !== undefined) {
       this.relay.stop();
       this.relay = undefined;

@@ -201,8 +201,13 @@ class UdpFlow {
 }
 
 export interface RelayListener {
-  /** Called with the number of bytes carried, so the UI can show traffic. */
-  onTraffic(bytes: number): void;
+  /**
+   * Called with the number of bytes carried, so the UI can show traffic.
+   *
+   * `upload` is true for bytes travelling from the client into the proxy: the
+   * list shows the two directions separately, the way the Android build does.
+   */
+  onTraffic(bytes: number, upload: boolean): void;
   onError(message: string): void;
 }
 
@@ -500,7 +505,7 @@ export class TunRelay {
         hexPrefix(payload, 16), existing.serial, key.dstAddress, key.dstPort);
       existing.recvSeq = (tcp.seq + tcp.dataLength) >>> 0;
       existing.receivedFromClient += payload.length;
-      this.listener.onTraffic(payload.length);
+      this.listener.onTraffic(payload.length, true);
       this.pushToStream(existing, payload);
       // Acknowledge immediately; the stream write is what actually matters.
       this.writeTcp(key, existing.sendSeq, existing.recvSeq, TCP_ACK, new Uint8Array(0));
@@ -628,7 +633,7 @@ export class TunRelay {
           hexPrefix(chunk, 16), connection.serial, connection.key.dstAddress, connection.key.dstPort);
         connection.lastActiveAt = Date.now();
         connection.sentToClient += chunk.length;
-        this.listener.onTraffic(chunk.length);
+        this.listener.onTraffic(chunk.length, false);
         this.writeTcp(connection.key, connection.sendSeq, connection.recvSeq, TCP_ACK | TCP_PSH, chunk);
         connection.sendSeq = (connection.sendSeq + chunk.length) >>> 0;
         // Data is flowing again, so go back to polling eagerly.
@@ -836,7 +841,7 @@ export class TunRelay {
       if (reply.data.length === 0) {
         continue;
       }
-      this.listener.onTraffic(reply.data.length);
+      this.listener.onTraffic(reply.data.length, false);
       // A tunnelled DNS answer is matched by the question it echoes, never by the
       // Session ID: the native layer keys a session by destination address, so
       // every concurrent lookup to one resolver comes back under the same ID.
@@ -1342,7 +1347,7 @@ export class TunRelay {
               reply.length, hexPrefix(reply, 14));
           }
         }
-        this.listener.onTraffic(reply.length);
+        this.listener.onTraffic(reply.length, false);
         this.writeUdp(flow.key, reply);
       });
       // The flow may have been swept while bind/protect were in flight.

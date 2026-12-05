@@ -13,6 +13,7 @@ import { describeNode, ProxyNode, ProxyType, Subscription } from '../model/Types
 import { SubscriptionService, ImportResult } from '../model/SubscriptionService';
 import { createDialer } from '../proxy/Dialer';
 import { isIpLiteral, resolveHostAddresses } from '../model/HostResolver';
+import { formatSpeed, NodeTraffic, trafficOf, TRAFFIC_FILE, TrafficBook } from '../model/Traffic';
 
 const DOMAIN = 0xF000;
 const TAG = 'fqrouter2-ui';
@@ -33,6 +34,8 @@ struct Index {
   @State subscriptionUrl: string = '';
   @State busy: boolean = false;
   @State trafficText: string = '0 B';
+  /** Per-node counters, refreshed by the extension once a second. */
+  @State trafficRows: NodeTraffic[] = [];
   @State errorText: string = '';
 
   private store: Store = Store.getInstance();
@@ -80,6 +83,12 @@ struct Index {
       if (traffic !== undefined) {
         this.trafficText = Store.formatBytes(traffic);
         dirty = true;
+      }
+      // The extension counts bytes in its own process, so it publishes the
+      // per-node table through a file in the shared sandbox rather than through
+      // AppStorage, which does not cross a process boundary.
+      if (this.context !== undefined) {
+        this.trafficRows = TrafficBook.read(`${this.context.filesDir}/${TRAFFIC_FILE}`);
       }
       // AppStorage only carries what the extension managed to write before it
       // went away: when the process is killed (by the system, or a crash) it
@@ -338,6 +347,35 @@ struct Index {
     this.reload();
   }
 
+  /**
+   * The four traffic columns of the Android list, folded onto one line.
+   *
+   * A phone row is too narrow for a real table, so each direction shows its
+   * speed first and the bytes it has carried second, marked with an arrow.
+   * Nodes with no traffic yet still get the line, in the secondary colour, so
+   * the list does not jump as soon as the first byte arrives.
+   */
+  @Builder
+  trafficLine(node: ProxyNode) {
+    Row() {
+      Text(`↓ ${formatSpeed(trafficOf(this.trafficRows, node.id).rxSpeed)}`)
+        .fontSize(11)
+        .fontColor($r('app.color.text_secondary'))
+      Text(` ${Store.formatBytes(trafficOf(this.trafficRows, node.id).rxBytes)}`)
+        .fontSize(11)
+        .fontColor($r('app.color.text_secondary'))
+      Text(`  ↑ ${formatSpeed(trafficOf(this.trafficRows, node.id).txSpeed)}`)
+        .fontSize(11)
+        .fontColor($r('app.color.text_secondary'))
+        .margin({ left: 8 })
+      Text(` ${Store.formatBytes(trafficOf(this.trafficRows, node.id).txBytes)}`)
+        .fontSize(11)
+        .fontColor($r('app.color.text_secondary'))
+    }
+    .margin({ top: 3 })
+    .width('100%')
+  }
+
   build() {
     Column() {
       // ---- status card ----
@@ -407,6 +445,7 @@ struct Index {
                   .margin({ top: 2 })
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
+                this.trafficLine(node)
               }
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
