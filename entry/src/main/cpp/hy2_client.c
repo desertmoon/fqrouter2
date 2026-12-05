@@ -2039,14 +2039,14 @@ int hy2_read(hy2_handle_t handle, hy2_stream_t stream, uint8_t *buf, size_t capa
 
         int64_t left = deadline - hy2_monotonic_ms();
         if (left <= 0) {
-            if (timeout_ms <= 0) {
-                /* Poll mode: nothing buffered right now is a normal, empty
-                 * result, not a failure. Returning -1 here made the ArkTS pump
-                 * treat an idle stream as a dead connection. */
-                return 0;
-            }
-            hy2_set_error("read timeout");
-            return -1;
+            /* Both poll mode and an expired blocking wait report "no bytes", not
+             * an error. hy2_client.h documents it that way, and the ArkTS side
+             * depends on it: a -1 here makes Stream.readSome treat an idle but
+             * healthy stream as a dead connection, and DohClient - which polls
+             * with a 100 ms timeout - tore down a working QUIC connection on
+             * every single query. Whether the peer really hung up is asked
+             * separately through hy2_stream_eof(). */
+            return 0;
         }
         if (left > 100) left = 100;
         struct timespec ts;
