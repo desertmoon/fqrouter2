@@ -32,12 +32,50 @@ struct Index {
 
   private store: Store = Store.getInstance();
   private context: common.UIAbilityContext | undefined = undefined;
+  private pollTimer: number = -1;
 
   aboutToAppear(): void {
     this.context = getContext(this) as common.UIAbilityContext;
     this.store.init(this.context);
     this.reload();
     this.vpnState = AppStorage.get<string>('vpnState') ?? 'disconnected';
+    this.startPolling();
+  }
+
+  aboutToDisappear(): void {
+    if (this.pollTimer !== -1) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = -1;
+    }
+  }
+
+  /**
+   * The VPN extension runs in its own process and reports the real outcome
+   * through AppStorage. Without polling, the page would keep showing whatever
+   * state the start request optimistically assumed.
+   */
+  private startPolling(): void {
+    this.pollTimer = setInterval(() => {
+      const state = AppStorage.get<string>('vpnState');
+      const error = AppStorage.get<string>('vpnError');
+      let dirty = false;
+      if (state !== undefined && state !== this.vpnState) {
+        this.vpnState = state;
+        dirty = true;
+      }
+      if (error !== undefined && error.length > 0 && error !== this.errorText) {
+        this.errorText = error;
+        dirty = true;
+      }
+      const traffic = AppStorage.get<number>('vpnTraffic');
+      if (traffic !== undefined) {
+        this.trafficText = Store.formatBytes(traffic);
+        dirty = true;
+      }
+      if (dirty) {
+        this.updateStatus();
+      }
+    }, 1000);
   }
 
   private reload(): void {
@@ -45,7 +83,11 @@ struct Index {
     this.nodes = config.nodes.slice();
     this.subscriptions = config.subscriptions.slice();
     this.selected = config.selectedNode;
-    this.vpnEnabled = config.enabled;
+    // config.enabled is only a hint that the user wanted the VPN on last time.
+    // AppStorage.vpnState is per-process, so after a restart there is no live
+    // VPN to match it: showing "connecting" forever would be a lie.
+    const liveState = AppStorage.get<string>('vpnState');
+    this.vpnEnabled = liveState === 'connected';
     this.updateStatus();
   }
 
@@ -86,12 +128,36 @@ struct Index {
       this.store.setEnabled(true);
       const want: Want = {
         bundleName: 'fq.router2.app',
+        moduleName: 'entry',
         abilityName: 'FqVpnExtension'
       };
-      await vpnExtension.startVpnExtensionAbility(want);
-      this.vpnState = 'connected';
-      this.vpnEnabled = true;
-      AppStorage.setOrCreate('vpnState', 'connected');
+      hilog.info(DOMAIN, TAG, 'requesting vpn extension start');
+      // The system may wait for a user authorization dialog that never shows up
+      // on every device, leaving this promise unsettled forever. The timeout
+      // only releases the UI: the extension reports the real outcome through
+      // AppStorage.vpnState, so a timeout must not be read as success.
+      let timedOut = false;
+      await Promise.race([
+        vpnExtension.startVpnExtensionAbility(want),
+        new Promise<void>((resolve: () => void) => {
+          setTimeout(() => {
+            timedOut = true;
+            hilog.warn(DOMAIN, TAG, 'startVpnExtensionAbility did not settle within 10s');
+            resolve();
+          }, 10000);
+        })
+      ]);
+      if (timedOut) {
+        this.errorText = '系统未响应 VPN 授权请求';
+        this.vpnState = 'failed';
+        this.store.setEnabled(false);
+        this.vpnEnabled = false;
+        promptAction.showToast({ message: this.errorText });
+      } else {
+        this.vpnState = 'connected';
+        this.vpnEnabled = true;
+        AppStorage.setOrCreate('vpnState', 'connected');
+      }
     } catch (e) {
       const err = e as BusinessError;
       this.errorText = `启动失败：${err.code ?? ''} ${err.message ?? JSON.stringify(e)}`;
